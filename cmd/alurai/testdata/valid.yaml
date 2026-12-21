@@ -1,0 +1,7 @@
+version: 1
+name: valid-test
+steps:
+  - id: plan
+    prompt: "Plan: {{ .Input }}"
+  - id: review
+    prompt: "Review: {{ .Steps.plan.Output }}"

@@ -1,0 +1,5 @@
+{"type":"step_start","sessionID":""}
+{"type":"text","sessionID":"ses_multi","part":{"type":"text","text":"  Hello"}}
+{"type":"text","sessionID":"ses_other","part":{"type":"text","text":"world  "}}
+{"type":"text","sessionID":"ses_other","part":{"type":"text","text":"third"}}
+{"type":"step_finish","sessionID":"ses_other","part":{"reason":"stop"}}

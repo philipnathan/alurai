@@ -1,0 +1,167 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"syscall"
+	"time"
+
+	"alurai/internal/engine"
+	"alurai/internal/flow"
+	"alurai/internal/harness/opencode"
+	"alurai/internal/logging"
+	"alurai/internal/store/filerun"
+)
+
+func cmdRun(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("run", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	fs.Usage = func() {
+		_, _ = fmt.Fprintln(stderr, "Usage: alurai run [-input string] [-dir string] [-timeout duration] [-harness string] [-bin string] [-log-level string] [-parent-session string] [-save-output] [flow.yaml]")
+	}
+
+	var (
+		input         string
+		dir           string
+		timeout       time.Duration
+		harness       string
+		bin           string
+		logLevel      string
+		parentSession string
+		saveOutput    bool
+	)
+	fs.StringVar(&input, "input", "", "value for {{ .Input }}")
+	fs.StringVar(&dir, "dir", ".", "project root; OpenCode runs here")
+	fs.DurationVar(&timeout, "timeout", 0, "per-step timeout (0 disables the timeout)")
+	fs.StringVar(&harness, "harness", "opencode", "harness to use")
+	fs.StringVar(&bin, "bin", "opencode", "path/name of the OpenCode executable")
+	fs.StringVar(&logLevel, "log-level", "info", "log level: debug|info|warn|error")
+	fs.StringVar(&parentSession, "parent-session", "", "OpenCode parent session ID for native child sessions")
+	fs.BoolVar(&saveOutput, "save-output", false, "save run artifacts and logs under .alurai/runs/<run-id>/")
+
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	rest := fs.Args()
+	if len(rest) > 1 {
+		_, _ = fmt.Fprintln(stderr, "error: too many arguments")
+		fs.Usage()
+		return 2
+	}
+
+	// Flag validation: every violation is invalid CLI usage (exit 2).
+	level, err := logging.ParseLevel(logLevel)
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "error: %v\n", err)
+		return 2
+	}
+	if timeout < 0 {
+		_, _ = fmt.Fprintf(stderr, "error: -timeout must not be negative (got %s)\n", timeout)
+		return 2
+	}
+	if harness != "opencode" {
+		_, _ = fmt.Fprintf(stderr, "error: harness %q is not supported yet (only \"opencode\")\n", harness)
+		return 2
+	}
+	if bin == "" {
+		_, _ = fmt.Fprintln(stderr, "error: -bin must not be empty")
+		return 2
+	}
+	info, err := os.Stat(dir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			_, _ = fmt.Fprintf(stderr, "error: -dir directory %q not found\n", dir)
+		} else {
+			_, _ = fmt.Fprintf(stderr, "error: -dir directory %q cannot be accessed: %v\n", dir, err)
+		}
+		return 2
+	}
+	if !info.IsDir() {
+		_, _ = fmt.Fprintf(stderr, "error: -dir %q is not a directory\n", dir)
+		return 2
+	}
+
+	// Resolve and validate the flow before creating the run (no artifacts/log yet).
+	var explicit string
+	if len(rest) == 1 {
+		explicit = rest[0]
+	}
+	flowPath, err := resolveFlowPath(explicit, dir, globalFlowPath())
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
+	}
+	fl, err := flow.LoadFile(flowPath)
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
+	}
+	if err := flow.Validate(fl); err != nil {
+		_, _ = fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
+	}
+
+	var adapter engine.Harness
+	if parentSession != "" {
+		adapter = opencode.NewChildSessions(bin, parentSession)
+	} else {
+		adapter = opencode.New(bin)
+	}
+	var store engine.RunStore
+	if saveOutput {
+		store = filerun.New(dir)
+	} else {
+		store = filerun.NewEphemeral()
+	}
+	runner, err := engine.NewRunner(adapter, store, nil)
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "error: failed to set up runner: %v\n", err)
+		return 1
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	opts := engine.RunOptions{
+		Dir:      dir,
+		Input:    input,
+		Timeout:  timeout,
+		LogLevel: level,
+		FlowPath: flowPath,
+		OnStepStart: func(index, total int, stepID string) {
+			_, _ = fmt.Fprintf(stderr, "[%d/%d] %s ...\n", index, total, stepID)
+		},
+	}
+
+	res, runErr := runner.Run(ctx, fl, opts)
+	if res.RunID == "" {
+		// Failed before a run was created: print the error to stderr, no report.
+		if runErr == nil {
+			runErr = errors.New("run produced no run id")
+		}
+		_, _ = fmt.Fprintf(stderr, "error: %v\n", runErr)
+		return 1
+	}
+
+	artifactsDir := ""
+	if saveOutput {
+		artifactsDir = filepath.Join(dir, ".alurai", "runs", res.RunID)
+	}
+	if _, err := fmt.Fprint(stdout, formatRunReport(res, runErr, artifactsDir, saveOutput)); err != nil {
+		_, _ = fmt.Fprintf(stderr, "error: failed to write report: %v\n", err)
+		return 1
+	}
+	if runErr != nil || res.Status != engine.StatusSucceeded {
+		if saveOutput {
+			_, _ = fmt.Fprintf(stderr, "detail: %s\n", filepath.Join(artifactsDir, "alurai.log.jsonl"))
+		}
+		return 1
+	}
+	return 0
+}

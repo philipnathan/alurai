@@ -1,0 +1,2 @@
+{"type":"step_start","sessionID":"ses_err"}
+{"type":"error","timestamp":1797766253000,"sessionID":"ses_err","error":{"type":"provider.no-route","message":"Model unavailable: fake/missing"}}

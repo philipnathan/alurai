@@ -1,0 +1,6 @@
+{"type":"step_start","sessionID":"ses_tool"}
+{"type":"tool_use","sessionID":"ses_tool","part":{"type":"tool-use","tool":"bash","state":{"status":"error","error":"permission rejected"}}}
+{"type":"tool_use","sessionID":"ses_tool","part":{"type":"tool-use","tool":"read","state":{"status":"completed"}}}
+{"type":"tool_use","sessionID":"ses_tool","part":{"type":"tool-use","tool":"bash","state":{"status":"error"}}}
+{"type":"text","sessionID":"ses_tool","part":{"type":"text","text":"Finished without tool"}}
+{"type":"step_finish","sessionID":"ses_tool","part":{"reason":"stop"}}

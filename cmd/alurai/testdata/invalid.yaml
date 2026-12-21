@@ -1,0 +1,6 @@
+name: invalid-test
+steps:
+  - id: plan
+    prompt: "Use {{ .Steps.review.Output }}"
+  - id: review
+    prompt: "Review"

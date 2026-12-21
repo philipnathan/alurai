@@ -1,0 +1,4 @@
+{"type":"step_start","timestamp":1797766251702,"sessionID":"ses_abc123","part":{"type":"step-start"}}
+{"type":"mystery","timestamp":1797766251800,"sessionID":"ses_abc123"}
+{"type":"text","timestamp":1797766252991,"sessionID":"ses_abc123","part":{"type":"text","text":"OK"}}
+{"type":"step_finish","timestamp":1797766252994,"sessionID":"ses_abc123","part":{"reason":"stop","cost":0,"tokens":{"input":10,"output":1}}}

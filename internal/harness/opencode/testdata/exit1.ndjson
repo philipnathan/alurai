@@ -1,0 +1,3 @@
+{"type":"step_start","sessionID":"ses_exit1"}
+{"type":"tool_use","sessionID":"ses_exit1","part":{"type":"tool-use","tool":"bash","state":{"status":"error"}}}
+{"type":"error","sessionID":"ses_exit1","error":{"type":"provider.no-route","message":"Model not available"}}
