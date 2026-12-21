@@ -389,6 +389,25 @@ func TestLoadFile(t *testing.T) {
 	if _, err := LoadFile(bad); err == nil || !strings.Contains(err.Error(), "is invalid") {
 		t.Errorf("LoadFile on an invalid file must return a clear error, got: %v", err)
 	}
+
+	t.Run("directory", func(t *testing.T) {
+		_, err := LoadFile(dir)
+		if err == nil || !strings.Contains(err.Error(), "is a directory") {
+			t.Errorf("LoadFile on a directory must return a directory error, got: %v", err)
+		}
+	})
+
+	t.Run("oversized", func(t *testing.T) {
+		huge := filepath.Join(dir, "huge.yaml")
+		content := "name: huge\n#" + strings.Repeat("x", MaxFlowFileBytes)
+		if err := os.WriteFile(huge, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		_, err := LoadFile(huge)
+		if err == nil || !strings.Contains(err.Error(), "too large") {
+			t.Errorf("LoadFile on an oversized file must fail with a size error, got: %v", err)
+		}
+	})
 }
 
 func TestRender(t *testing.T) {

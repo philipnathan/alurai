@@ -7,7 +7,13 @@ import {
   mock,
   test,
 } from "bun:test"
-import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import {
+  chmodSync,
+  existsSync,
+  mkdtempSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 
@@ -20,6 +26,7 @@ mock.module("@opencode/plugin", () => ({
 const { default: plugin } = await import("./alurai.ts")
 
 type CommandDef = {
+  description?: string
   execute: (input: {
     sessionID: string
     prompt?: { text?: string }
@@ -28,8 +35,15 @@ type CommandDef = {
 }
 
 type ToolDef = {
+  description?: string
+  input?: {
+    type?: string
+    properties?: Record<string, unknown>
+    required?: string[]
+    additionalProperties?: boolean
+  }
   execute: (
-    input: { input?: string; save_output?: boolean },
+    input: { input?: string; save_output?: boolean; flow?: string },
     context: { sessionID: string; signal: AbortSignal },
   ) => Promise<{ content: string }>
 }
@@ -59,6 +73,14 @@ beforeAll(() => {
     fakeBin,
     [
       "#!/bin/sh",
+      'if [ "$1" = "validate" ]; then',
+      '  if [ -n "$ALURAI_FAKE_VALIDATE_FAIL" ]; then',
+      '    printf \'%s\\n\' "$ALURAI_FAKE_VALIDATE_FAIL" >&2',
+      "    exit 1",
+      "  fi",
+      "  printf 'OK\\n'",
+      "  exit 0",
+      "fi",
       "printf 'fake-alurai'",
       'for arg in "$@"; do printf \' [%s]\' "$arg"; done',
       "printf '\\n'",
@@ -112,6 +134,7 @@ async function createHarness(): Promise<Harness> {
 function requestFromInstruction(text: string): {
   input: string
   save_output: boolean
+  flow?: string
 } {
   const match = text.match(/```json\n([\s\S]*?)\n```/)
   if (!match) throw new Error(`instruction has no JSON block:\n${text}`)
@@ -351,5 +374,355 @@ describe("alurai_run tool uses the pending /run-flow invocation", () => {
     Date.now = () => new Date("2026-12-21T00:11:00Z").getTime()
     const result = await h.tool.execute({ input: "riset X" }, toolContext())
     expect(result.content).toContain("no pending /run-flow invocation")
+  })
+})
+
+describe("/run-flow --flow flag parsing and forwarding", () => {
+  test("selects a flow and keeps the input and transcript label", async () => {
+    const h = await createHarness()
+    const typed =
+      "/run-flow --flow .alurai/flows/bugfix.yaml perbaiki login timeout"
+    const payload = await runFlow(h, typed)
+    expect(payload.description).toBe(typed)
+    expect(requestFromInstruction(payload.text)).toEqual({
+      input: "perbaiki login timeout",
+      flow: ".alurai/flows/bugfix.yaml",
+      save_output: false,
+    })
+
+    const result = await h.tool.execute(
+      { input: "ignored" },
+      toolContext(),
+    )
+    expect(result.content).toContain(
+      "[run] [-parent-session] [ses_test] [-dir] [.] [-flow] [.alurai/flows/bugfix.yaml] [-input] [perbaiki login timeout]",
+    )
+    expect(result.content).toContain("exit_code: 0")
+  })
+
+  test("accepts --flow=<path> and combines with --save-output in any order", async () => {
+    const cases = [
+      "/run-flow --save-output --flow=.alurai/flows/development.yaml tambah fitur",
+      "/run-flow --flow .alurai/flows/development.yaml --save-output tambah fitur",
+      "/run-flow --flow=.alurai/flows/development.yaml --save-output tambah fitur",
+      "/run-flow --save-output --flow .alurai/flows/development.yaml tambah fitur",
+    ]
+    for (const typed of cases) {
+      const h = await createHarness()
+      const payload = await runFlow(h, typed)
+      expect(payload.description).toBe(typed)
+      expect(requestFromInstruction(payload.text)).toEqual({
+        input: "tambah fitur",
+        flow: ".alurai/flows/development.yaml",
+        save_output: true,
+      })
+
+      const result = await h.tool.execute({ input: "ignored" }, toolContext())
+      expect(result.content).toContain("[-flow] [.alurai/flows/development.yaml]")
+      expect(result.content).toContain("[-save-output]")
+      expect(result.content).toContain("[-input] [tambah fitur]")
+      expect(result.content).toContain(
+        "[run] [-parent-session] [ses_test] [-dir] [.] [-flow] [.alurai/flows/development.yaml] [-save-output] [-input] [tambah fitur]",
+      )
+    }
+  })
+
+  test("runs selected flow with empty input when no input is given", async () => {
+    for (const typed of [
+      "/run-flow --flow .alurai/flows/bugfix.yaml",
+      "/run-flow --flow=.alurai/flows/bugfix.yaml",
+    ]) {
+      const h = await createHarness()
+      const payload = await runFlow(h, typed)
+      expect(payload.description).toBe(typed)
+      expect(requestFromInstruction(payload.text)).toEqual({
+        input: "",
+        flow: ".alurai/flows/bugfix.yaml",
+        save_output: false,
+      })
+      const result = await h.tool.execute({ input: "ignored" }, toolContext())
+      expect(result.content).toContain("[-flow] [.alurai/flows/bugfix.yaml]")
+      expect(result.content).not.toContain("[-input]")
+      expect(result.content).not.toContain("error")
+      expect(result.content).toContain("exit_code: 0")
+    }
+  })
+
+  test("only parses leading flags; later flags and after -- are literal input", async () => {
+    const literalCases: Array<{ typed: string; input: string }> = [
+      {
+        typed: "/run-flow perbaiki login --flow .alurai/flows/bugfix.yaml",
+        input: "perbaiki login --flow .alurai/flows/bugfix.yaml",
+      },
+      {
+        typed: "/run-flow -- --flow .alurai/flows/bugfix.yaml menjadi input",
+        input: "--flow .alurai/flows/bugfix.yaml menjadi input",
+      },
+      {
+        typed: "/run-flow --other riset",
+        input: "--other riset",
+      },
+    ]
+    for (const { typed, input } of literalCases) {
+      const h = await createHarness()
+      const payload = await runFlow(h, typed)
+      expect(payload.description).toBe(typed)
+      const request = requestFromInstruction(payload.text)
+      expect(request.input).toBe(input)
+      expect(request.flow).toBeUndefined()
+      expect(request.save_output).toBe(false)
+      const result = await h.tool.execute({ input: "ignored" }, toolContext())
+      expect(result.content).not.toContain("[-flow]")
+      expect(result.content).toContain(`[-input] [${input}]`)
+    }
+
+    const h = await createHarness()
+    const payload = await runFlow(h, "/run-flow --save-output --flow .alurai/flows/a.yaml -- --save-output teks")
+    expect(requestFromInstruction(payload.text)).toEqual({
+      input: "--save-output teks",
+      flow: ".alurai/flows/a.yaml",
+      save_output: true,
+    })
+    const result = await h.tool.execute({ input: "ignored" }, toolContext())
+    expect(result.content).toContain("[-flow] [.alurai/flows/a.yaml]")
+    expect(result.content).toContain("[-save-output]")
+    expect(result.content).toContain("[-input] [--save-output teks]")
+  })
+
+  test("repeated --flow uses the last value", async () => {
+    for (const typed of [
+      "/run-flow --flow .alurai/flows/a.yaml --flow .alurai/flows/b.yaml isi",
+      "/run-flow --flow=.alurai/flows/a.yaml --flow=.alurai/flows/b.yaml isi",
+    ]) {
+      const h = await createHarness()
+      const payload = await runFlow(h, typed)
+      expect(requestFromInstruction(payload.text)).toEqual({
+        input: "isi",
+        flow: ".alurai/flows/b.yaml",
+        save_output: false,
+      })
+      const result = await h.tool.execute({ input: "ignored" }, toolContext())
+      expect(result.content).toContain("[-flow] [.alurai/flows/b.yaml]")
+      expect(result.content).not.toContain(".alurai/flows/a.yaml")
+    }
+  })
+
+  test("incomplete --flow fails before synthetic prompt, enqueue, or spawn", async () => {
+    const invalidCases = [
+      "/run-flow --flow",
+      "/run-flow --flow= isi",
+      "/run-flow --flow=",
+      "/run-flow --save-output --flow",
+      "/run-flow --flow --save-output",
+      "/run-flow --flow -- isi",
+      "/run-flow --flow .alurai/flows/a.yaml --flow",
+      "/run-flow --flow .alurai/flows/a.yaml --flow= isi",
+    ]
+    for (const typed of invalidCases) {
+      const h = await createHarness()
+      let error: unknown
+      try {
+        await h.command.execute({
+          sessionID: "ses_test",
+          prompt: { text: typed },
+          delivery: "immediate",
+        })
+      } catch (err) {
+        error = err
+      }
+      expect(error).toBeInstanceOf(Error)
+      expect((error as Error).message).toContain("--flow")
+      expect(h.synthetic).toHaveLength(0)
+
+      // No pending invocation was enqueued, so the tool must not spawn.
+      const result = await h.tool.execute({ input: "isi" }, toolContext())
+      expect(result.content).toContain("no pending /run-flow invocation")
+      expect(result.content).not.toContain("fake-alurai")
+    }
+  })
+
+  test("parse error does not change an existing pending invocation queue", async () => {
+    const h = await createHarness()
+    await runFlow(h, "/run-flow --flow .alurai/flows/a.yaml isi")
+    expect(h.synthetic).toHaveLength(1)
+
+    await expect(
+      h.command.execute({
+        sessionID: "ses_test",
+        prompt: { text: "/run-flow --flow= isi" },
+        delivery: "immediate",
+      }),
+    ).rejects.toThrow(/--flow/)
+    expect(h.synthetic).toHaveLength(1)
+
+    const result = await h.tool.execute({ input: "ignored" }, toolContext())
+    expect(result.content).toContain("[-flow] [.alurai/flows/a.yaml]")
+    expect(result.content).toContain("[-input] [isi]")
+  })
+
+  test("model-supplied flow arguments are ignored", async () => {
+    const h = await createHarness()
+    await runFlow(h, "/run-flow --flow .alurai/flows/bugfix.yaml isi")
+    const result = await h.tool.execute(
+      {
+        input: "diubah model",
+        save_output: true,
+        flow: ".alurai/flows/development.yaml",
+      },
+      toolContext(),
+    )
+    expect(result.content).toContain("[-flow] [.alurai/flows/bugfix.yaml]")
+    expect(result.content).toContain("[-input] [isi]")
+    expect(result.content).not.toContain("development.yaml")
+    expect(result.content).not.toContain("[-save-output]")
+
+    const h2 = await createHarness()
+    await runFlow(h2, "/run-flow isi")
+    const result2 = await h2.tool.execute(
+      {
+        input: "isi",
+        save_output: true,
+        flow: ".alurai/flows/development.yaml",
+      },
+      toolContext(),
+    )
+    expect(result2.content).not.toContain("[-flow]")
+    expect(result2.content).not.toContain("development.yaml")
+    expect(result2.content).not.toContain("[-save-output]")
+    expect(result2.content).toContain("[-input] [isi]")
+  })
+
+  test("tool schema has no flow property and command description mentions --flow", async () => {
+    const h = await createHarness()
+    expect(h.tool.input?.properties).toBeDefined()
+    expect(h.tool.input?.properties?.flow).toBeUndefined()
+    expect(h.tool.input?.properties?.input).toBeDefined()
+    expect(h.tool.input?.properties?.save_output).toBeDefined()
+    expect(h.command.description).toContain("--flow")
+  })
+
+  test("passes a flow path beginning with a dash as the -flow value", async () => {
+    const h = await createHarness()
+    await runFlow(h, "/run-flow --flow -dash-flow.yaml isi")
+    const result = await h.tool.execute({ input: "ignored" }, toolContext())
+    expect(result.content).toContain("[-flow] [-dash-flow.yaml]")
+    expect(result.content).toContain("[-input] [isi]")
+  })
+
+  test("passes shell metacharacters literally without invoking a shell", async () => {
+    const sentinel = join(tempDir, "shell-injection-sentinel")
+    rmSync(sentinel, { force: true })
+    const h = await createHarness()
+    const flowPath = `.alurai/flows/$HOME;x.yaml`
+    const input = `isi; touch ${sentinel} $()`
+    await runFlow(h, `/run-flow --flow ${flowPath} ${input}`)
+    const result = await h.tool.execute({ input: "ignored" }, toolContext())
+    expect(result.content).toContain(`[-flow] [${flowPath}]`)
+    expect(result.content).toContain(`[-input] [${input}]`)
+    expect(existsSync(sentinel)).toBe(false)
+  })
+
+  test("pairs queued flow selections with their inputs in order", async () => {
+    const h = await createHarness()
+    await runFlow(h, "/run-flow --flow .alurai/flows/a.yaml isi-a")
+    await runFlow(h, "/run-flow --save-output --flow b.yaml isi-b")
+
+    const first = await h.tool.execute({ input: "x" }, toolContext())
+    expect(first.content).toContain("[-flow] [.alurai/flows/a.yaml]")
+    expect(first.content).toContain("[-input] [isi-a]")
+    expect(first.content).not.toContain("[-save-output]")
+
+    const second = await h.tool.execute({ input: "x" }, toolContext())
+    expect(second.content).toContain("[-flow] [b.yaml]")
+    expect(second.content).toContain("[-save-output]")
+    expect(second.content).toContain("[-input] [isi-b]")
+
+    const third = await h.tool.execute({ input: "x" }, toolContext())
+    expect(third.content).toContain("no pending /run-flow invocation")
+  })
+
+  test("accepts single-dash -flow/-flow= and -save-output aliases in chat", async () => {
+    const cases: Array<{ typed: string; flow: string; input: string; save: boolean }> = [
+      {
+        typed: "/run-flow -flow ringkas-dokumen.yaml -save-output ringkas ini",
+        flow: "ringkas-dokumen.yaml",
+        input: "ringkas ini",
+        save: true,
+      },
+      {
+        typed: "/run-flow -flow=ringkas-dokumen.yaml isi",
+        flow: "ringkas-dokumen.yaml",
+        input: "isi",
+        save: false,
+      },
+    ]
+    for (const tc of cases) {
+      const h = await createHarness()
+      const payload = await runFlow(h, tc.typed)
+      expect(payload.description).toBe(tc.typed)
+      expect(requestFromInstruction(payload.text)).toEqual({
+        input: tc.input,
+        flow: tc.flow,
+        save_output: tc.save,
+      })
+      const result = await h.tool.execute({ input: "ignored" }, toolContext())
+      expect(result.content).toContain(`[-flow] [${tc.flow}]`)
+      expect(result.content).toContain(`[-input] [${tc.input}]`)
+      if (tc.save) expect(result.content).toContain("[-save-output]")
+    }
+  })
+
+  test("missing or invalid flow fails before synthetic prompt, enqueue, or run spawn", async () => {
+    const previous = process.env.ALURAI_FAKE_VALIDATE_FAIL
+    process.env.ALURAI_FAKE_VALIDATE_FAIL =
+      'error: flow file "ringkas-dokumen.yaml" not found; searched: /tmp/x'
+    try {
+      const h = await createHarness()
+      let error: unknown
+      try {
+        await h.command.execute({
+          sessionID: "ses_test",
+          prompt: { text: "/run-flow --flow ringkas-dokumen.yaml isi" },
+          delivery: "immediate",
+        })
+      } catch (err) {
+        error = err
+      }
+      expect(error).toBeInstanceOf(Error)
+      expect((error as Error).message).toContain("not found")
+      expect((error as Error).message).toContain("ringkas-dokumen.yaml")
+      expect(h.synthetic).toHaveLength(0)
+
+      const result = await h.tool.execute({ input: "isi" }, toolContext())
+      expect(result.content).toContain("no pending /run-flow invocation")
+      expect(result.content).not.toContain("fake-alurai")
+    } finally {
+      if (previous === undefined) delete process.env.ALURAI_FAKE_VALIDATE_FAIL
+      else process.env.ALURAI_FAKE_VALIDATE_FAIL = previous
+    }
+  })
+
+  test("validation failure does not disturb an existing pending invocation", async () => {
+    const h = await createHarness()
+    await runFlow(h, "/run-flow --flow .alurai/flows/a.yaml isi")
+
+    const previous = process.env.ALURAI_FAKE_VALIDATE_FAIL
+    process.env.ALURAI_FAKE_VALIDATE_FAIL = "error: flow is invalid"
+    try {
+      await expect(
+        h.command.execute({
+          sessionID: "ses_test",
+          prompt: { text: "/run-flow --flow .alurai/flows/rusak.yaml isi" },
+          delivery: "immediate",
+        }),
+      ).rejects.toThrow(/flow is invalid/)
+    } finally {
+      if (previous === undefined) delete process.env.ALURAI_FAKE_VALIDATE_FAIL
+      else process.env.ALURAI_FAKE_VALIDATE_FAIL = previous
+    }
+    expect(h.synthetic).toHaveLength(1)
+    const result = await h.tool.execute({ input: "ignored" }, toolContext())
+    expect(result.content).toContain("[-flow] [.alurai/flows/a.yaml]")
+    expect(result.content).toContain("[-input] [isi]")
   })
 })

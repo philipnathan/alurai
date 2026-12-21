@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"os"
 
 	"gopkg.in/yaml.v3"
 )
@@ -71,11 +70,39 @@ func Parse(data []byte) (*Flow, error) {
 	return &f, nil
 }
 
-// LoadFile reads a flow file and parses it.
+// MaxFlowFileBytes bounds how much of a flow file Alurai reads into memory.
+const MaxFlowFileBytes = 1 << 20
+
+// LoadFile reads a flow file and parses it. The regular-file check and the
+// bounded read are performed on the same open handle so a path swapped after
+// an earlier stat check cannot redirect the read to a FIFO/device or exceed the
+// size limit.
 func LoadFile(path string) (*Flow, error) {
-	data, err := os.ReadFile(path)
+	file, err := openFlowFile(path)
 	if err != nil {
 		return nil, fmt.Errorf("failed to read flow file %q: %w", path, err)
+	}
+	defer file.Close()
+
+	info, err := file.Stat()
+	if err != nil {
+		return nil, fmt.Errorf("failed to read flow file %q: %w", path, err)
+	}
+	if info.IsDir() {
+		return nil, fmt.Errorf("flow path %q is a directory, not a file", path)
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("flow path %q is not a regular file", path)
+	}
+	if info.Size() > MaxFlowFileBytes {
+		return nil, fmt.Errorf("flow file %q is too large (%d bytes; limit %d bytes)", path, info.Size(), MaxFlowFileBytes)
+	}
+	data, err := io.ReadAll(io.LimitReader(file, MaxFlowFileBytes+1))
+	if err != nil {
+		return nil, fmt.Errorf("failed to read flow file %q: %w", path, err)
+	}
+	if len(data) > MaxFlowFileBytes {
+		return nil, fmt.Errorf("flow file %q is too large (limit %d bytes)", path, MaxFlowFileBytes)
 	}
 	f, err := Parse(data)
 	if err != nil {

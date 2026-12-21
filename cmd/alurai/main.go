@@ -10,8 +10,8 @@ import (
 const usageText = `Alurai — AI flows as code for OpenCode.
 
 Usage:
-  alurai validate [flow.yaml]
-  alurai run [-input string] [-dir string] [-timeout duration] [-harness string] [-bin string] [-log-level string] [-parent-session string] [-save-output] [flow.yaml]
+  alurai validate [-flow string] [flow.yaml]
+  alurai run [-input string] [-dir string] [-timeout duration] [-harness string] [-bin string] [-log-level string] [-parent-session string] [-save-output] [-flow string] [flow.yaml]
   alurai install-command [-dir string] [-global] [-force]
 
 Commands:
@@ -28,6 +28,15 @@ Run flags:
   -log-level string  operational log level: debug|info|warn|error (default "info")
   -parent-session string  OpenCode parent session ID; runs each step in a child session via opencode api (used by /run-flow)
   -save-output       save run artifacts and logs under .alurai/runs/<run-id>/ (default false)
+  -flow string       select a flow file: a bare filename (e.g. bugfix.yaml) is searched in <dir>/.alurai/flows then the global alurai/flows directory; a path is resolved relative to -dir (or absolute). A selected flow never falls back to the default flow.yaml; cannot be combined with a positional [flow.yaml]
+
+Validate flags:
+  -flow string       select a flow file: a bare filename is searched in .alurai/flows then the global alurai/flows directory; a path is resolved relative to cwd (or absolute). A selected flow never falls back to the default flow.yaml; cannot be combined with a positional [flow.yaml]
+
+Flow resolution:
+  without -flow or [flow.yaml], Alurai uses <dir>/.alurai/flows/flow.yaml, then legacy <dir>/.alurai/flow.yaml, then the global flows directory fallback.
+  A positional [flow.yaml] is relative to the shell cwd (legacy behavior).
+  With -flow, a bare filename is searched in project flows then global flows; a path is tried exactly. Any failure is fatal and never falls back to the default flow.yaml.
 
 Exit codes: 0 success, 1 validation/step/runtime failure, 2 invalid CLI usage.
 `

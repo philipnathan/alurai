@@ -83,6 +83,41 @@ func TestInstallCommandExistingFileNeedsForce(t *testing.T) {
 	}
 }
 
+func TestInstallCommandUpgradeFromOldPluginWithFlowSupport(t *testing.T) {
+	projectDir := t.TempDir()
+	target := filepath.Join(projectDir, ".opencode", "plugins", "alurai.ts")
+	if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	oldPlugin := "// old plugin without flow selection\n"
+	if err := os.WriteFile(target, []byte(oldPlugin), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var stdout, stderr bytes.Buffer
+	if code := run([]string{"install-command", "-dir", projectDir}, &stdout, &stderr); code != 1 {
+		t.Fatalf("without -force exit code = %d, want 1", code)
+	}
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"install-command", "-dir", projectDir, "-force"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("with -force exit code = %d, want 0; stderr: %s", code, stderr.String())
+	}
+	data, err := os.ReadFile(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	content := string(data)
+	if content != examples.RunFlowPlugin {
+		t.Errorf("upgraded plugin differs from embedded plugin")
+	}
+	for _, want := range []string{"--flow", "-flow"} {
+		if !strings.Contains(content, want) {
+			t.Errorf("upgraded plugin does not contain %q", want)
+		}
+	}
+}
+
 func TestInstallCommandGlobalUsesXDGConfigHome(t *testing.T) {
 	xdg := t.TempDir()
 	t.Setenv("XDG_CONFIG_HOME", xdg)

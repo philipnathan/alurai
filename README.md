@@ -44,7 +44,7 @@ Alurai can be used in two ways:
 | Mode | Trigger | Step sessions | Best for |
 |---|---|---|---|
 | **Terminal** | `alurai run ...` | One `opencode run` process per step (archived top-level sessions) | scripts, CI, deterministic/unattended runs |
-| **OpenCode chat** | `/run-flow <input>` | One **native OpenCode child session** per step (`parentID` = chat session), visible in the **Subagents** panel | interactive use where you want to see the agent(s) at work |
+| **OpenCode chat** | `/run-flow [--flow ...] <input>` | One **native OpenCode child session** per step (`parentID` = chat session), visible in the **Subagents** panel | interactive use where you want to see the agent(s) at work |
 
 Terminal mode needs only the `alurai` binary and a flow file. OpenCode chat
 mode additionally installs a small OpenCode plugin (it registers `/run-flow`
@@ -54,7 +54,7 @@ and the `alurai_run` tool; no custom agent or command markdown is needed).
 |---|---|---|
 | `alurai` CLI binary | `/path/to/alurai/bin/alurai` (built below), on `PATH` or `ALURAI_BIN` | Once per machine |
 | OpenCode `/run-flow` integration (optional) | global under `~/.config/opencode/plugins/`, or `<project>/.opencode/plugins/` (only `alurai.ts`) | Once per machine or per project |
-| Flow definition | `<project>/.alurai/flow.yaml` (or optional global fallback, see [Flow resolution](#flow-resolution)) | Once per project |
+| Flow definition | `<project>/.alurai/flows/flow.yaml` by default (legacy `.alurai/flow.yaml` still recognized), or selected with `-flow` / `--flow` (see [Flow resolution](#flow-resolution)) | Once per project |
 
 **Run artifacts are opt-in.** By default (`-save-output=false`) a run writes
 nothing under `.alurai/runs/`: it still validates, executes every step, and
@@ -108,8 +108,8 @@ Notes:
 
 ```bash
 cd /path/to/project
-mkdir -p .alurai
-cp /path/to/alurai/examples/flow.yaml .alurai/flow.yaml
+mkdir -p .alurai/flows
+cp /path/to/alurai/examples/flow.yaml .alurai/flows/flow.yaml
 ```
 
 The starter flow is deliberately simple and uses OpenCode's default agent and
@@ -129,6 +129,48 @@ Check it (no model is called):
 alurai validate
 # OK: "hello", 1 step
 ```
+
+You can keep multiple flows in one project and select one explicitly. Flows
+live together in one place per scope (`flows/`), and the default flow is just
+`flow.yaml` inside that folder:
+
+```text
+.alurai/
+  flows/
+    flow.yaml                 # default flow, used without a flag
+    development.yaml
+    bugfix.yaml
+```
+
+Legacy `.alurai/flow.yaml` at the project root is still recognized when
+`.alurai/flows/flow.yaml` is absent. The same layout applies globally under
+`~/.config/opencode/alurai/flows/` (or `$XDG_CONFIG_HOME/opencode/alurai/flows/`).
+
+Save additional flows under `.alurai/flows/` (each with its own unique `name`)
+and validate the selected one without calling a model:
+
+```bash
+alurai validate -flow .alurai/flows/development.yaml
+alurai validate -flow development.yaml   # bare filename: project flows then global flows
+# OK: "development", 3 steps
+```
+
+`-flow` accepts either a **bare filename** or a **path**:
+
+- Bare filename (no `/`, e.g. `ringkas-dokumen.yaml`) is searched in
+  `<project>/.alurai/flows/` first, then the global alurai `flows/` directory.
+  Legacy project/global locations are kept as later fallbacks. If not found,
+  the error is concise and lists the searched paths as bullets plus available
+  flow files.
+- A path (containing `/`, `..`, or absolute) is resolved relative to the
+  project root (`-dir` for `run`, or the current directory for `validate`) or
+  used directly when absolute; it is tried exactly with no fallback.
+
+A selected flow never falls back to the default `flow.yaml`: if the chosen file
+is missing, unreadable, not a regular file, or invalid, the command fails with
+exit code `1` and an error naming the path (or searched candidates for a bare
+filename). `-flow` cannot be combined with a positional `[flow.yaml]` argument
+(exit code `2`), and if repeated, the last value wins.
 
 ### 3. Run it from the terminal
 
@@ -156,6 +198,18 @@ To run from another directory, point `-dir` at the project root:
 
 ```bash
 alurai run -dir /path/to/project -input "shopping cart feature"
+```
+
+Select a specific flow file with `-flow`. A bare filename is searched in
+`.alurai/flows/` then the global flows directory; a relative path is resolved
+against the project root (`-dir`), not the shell's current directory; an
+absolute path or a path outside the project (for example via `..`) is also
+accepted because you chose it explicitly:
+
+```bash
+alurai run -dir /path/to/project -flow ringkas-dokumen.yaml -input "ringkas dokumen"
+alurai run -dir /path/to/project -flow .alurai/flows/bugfix.yaml -input "perbaiki login timeout"
+alurai run -dir /path/to/project -flow /shared/flows/review.yaml -input "review changes" -save-output
 ```
 
 If you only need terminal/CI usage, you can stop here. The next two steps add
@@ -220,14 +274,54 @@ flags immediately after `/run-flow` (default is not to save):
 /run-flow --save-output shopping cart feature
 ```
 
-Flags are only parsed directly after `/run-flow`, and `--save-output` may be
-repeated. Use `--` to end flag parsing when the input itself starts with `--`.
-Without a leading flag or `--`, a later `--save-output` (for example
+To select a flow file for this chat run, add a leading `--flow <value>` or
+`--flow=<value>` flag (single-dash aliases `-flow`/`-flow=` are also accepted;
+value can be a bare filename searched in project then global `flows/`, a path
+relative to the project directory, or absolute):
+
+```text
+/run-flow --flow ringkas-dokumen.yaml ringkas dokumen ini
+/run-flow --flow .alurai/flows/bugfix.yaml perbaiki login timeout
+/run-flow --save-output --flow=.alurai/flows/development.yaml tambah fitur
+/run-flow --flow .alurai/flows/bugfix.yaml
+/run-flow --flow .alurai/flows/development.yaml --save-output tambah fitur
+```
+
+The flow path is bound by the plugin when you submit the command, so the model
+cannot change or add it through `alurai_run` arguments. Before sending the
+synthetic prompt, the plugin runs `alurai validate` for the selected flow (or the
+default flow when omitted); a missing or invalid flow is rejected immediately
+without a model turn. If `--flow` is omitted, the project
+`.alurai/flows/flow.yaml` (then legacy `.alurai/flow.yaml`, then the global
+flows fallback) is used as before.
+
+Flags are only parsed directly after `/run-flow`; `--save-output`/`-save-output`
+and `--flow`/`-flow` may be repeated and combined in any order (last value wins).
+`--flow` without a value, or with an empty value (`--flow=`), is rejected with an
+error before the plugin sends a synthetic prompt or spawns `alurai`. If `--flow` is
+followed by another token, that token is treated as the path (even when it
+looks like an unknown `--flag`); the CLI then fails clearly if no such file
+exists. Use `--` to end flag parsing when the input
+itself starts with `--`; a later `--flow` or `--save-output` (for example
 `/run-flow shopping cart feature --save-output`) is literal input, not a flag:
 
 ```text
 /run-flow -- --save-output tokens
+/run-flow -- --flow .alurai/flows/bugfix.yaml is literal input
+/run-flow fix login --flow .alurai/flows/bugfix.yaml
 ```
+
+Paths with spaces are not reliably supported in `/run-flow` (there is no shell
+quoting parser); use the terminal for those. In chat the path is passed to
+`alurai` as a direct process argument (no shell), and relative paths resolve
+against the OpenCode session's project directory.
+
+> **Upgrading the plugin:** `--flow` support lives in the OpenCode plugin, not
+> in OpenCode itself. After upgrading the `alurai` binary, reinstall the plugin
+> with `alurai install-command -force` (or `-global -force`) and reload OpenCode
+> (`opencode reload` or `/reload`). An older installed plugin treats `--flow ...`
+> as literal input and runs the default flow. Upgrade the binary before the
+> plugin; a new plugin talking to an old binary fails when `-flow` is passed.
 
 What happens:
 
@@ -235,20 +329,21 @@ What happens:
    up in the command menu just like another plugin/skill command. Selecting it
    keeps your current agent (Build, Plan, etc.) — there is no extra agent.
 2. The command handler parses leading flags in a loop (`--save-output`,
-   repeatable; `--` ends flag parsing) directly after `/run-flow` and submits
-   a hidden synthetic prompt to the current session. A later `--save-output`
-   stays part of the input.
+   `--flow <path>`, `--flow=<path>`, repeatable; `--` ends flag parsing) directly
+   after `/run-flow` and submits a hidden synthetic prompt to the current
+   session. A later `--flow` or `--save-output` stays part of the input.
    Its transcript label is exactly what you typed (`/run-flow ...`); the long
    instruction is hidden from the chat. The synthetic prompt tells the current
    agent to call the plugin tool `alurai_run` once. The plugin binds the parsed
-   `input` and `save_output` to this command invocation, so `alurai_run` uses
-   those values and ignores whatever arguments the model passes.
+   `input`, `flow`, and `save_output` to this command invocation, so `alurai_run`
+   uses those values and ignores whatever arguments the model passes.
 3. The plugin (`examples/opencode/plugins/alurai.ts`) spawns `alurai run
-   -parent-session <chat-session-id> -dir .` (plus `-save-output` when
-   requested). Alurai remains the deterministic orchestrator, while each flow
-   step runs in a **native OpenCode child session** whose `parentID` is your
-   chat session. Step sessions appear in OpenCode's **Subagents** panel with
-   titles like `Alurai: outline`, and run sequentially and synchronously.
+   -parent-session <chat-session-id> -dir .` (plus `-flow <path>` when selected
+   and `-save-output` when requested) with direct argv, without a shell. Alurai
+   remains the deterministic orchestrator, while each flow step runs in a
+   **native OpenCode child session** whose `parentID` is your chat session. Step
+   sessions appear in OpenCode's **Subagents** panel with titles like
+   `Alurai: outline`, and run sequentially and synchronously.
 4. Each child result is fed into the next step's prompt. After the last step,
    the agent returns `alurai_run`'s content (report + `exit_code`); on failure
    it also includes stderr (`detail:` line when artifacts were saved). With
@@ -263,10 +358,19 @@ Notes:
   limit. Child completion is detected by polling the session; canceling the
   tool interrupts the running child session.
 - `/run-flow` depends on the current agent calling `alurai_run` once in response
-  to the hidden synthetic prompt; the parsed `input` and `save_output` are bound
-  by the plugin and cannot be changed by the model's tool arguments. The
-  pending binding expires after 10 minutes if the tool is never called. For
+  to the hidden synthetic prompt; the parsed `input`, `flow`, and `save_output`
+  are bound by the plugin and cannot be changed by the model's tool arguments.
+  The pending binding expires after 10 minutes if the tool is never called. For
   guaranteed unattended execution (scripts/CI), use terminal `alurai run`.
+- What the plugin binds is the **flow path you selected**, not a snapshot of its
+  contents. If the file changes between `/run-flow` and the tool executing (for
+  example a model with write permission edits it), the new contents run. Treat
+  flow files like code/configuration: they execute with your OpenCode
+  permissions. Paths outside the project and symlinks are followed; with
+  `--save-output` the complete selected flow file is copied into the run
+  snapshot, and the absolute path appears in `run.json` and the logs (the
+  chat report itself still prints only `flow: <name>`). There is no flow path
+  sandbox.
 - Saved runs are never cleaned up automatically; delete old
   `.alurai/runs/<run-id>/` folders yourself when you no longer need them.
 - After `/run-flow`, your session keeps its current agent and sticks to normal
@@ -338,7 +442,7 @@ such as `/path/to/project/.alurai/runs/<run-id>/`. The same applies to the
 
 ## How it works
 
-1. You write a flow in `.alurai/flow.yaml` at the root of your project.
+1. You write a flow in `.alurai/flows/flow.yaml` (legacy `.alurai/flow.yaml` is also recognized) at the root of your project.
 2. `alurai validate` checks the YAML, step rules, and templates **without**
    calling a model.
 3. `alurai run` executes the steps one by one:
@@ -452,18 +556,25 @@ Global installation writes (a project-local install uses
 `<project>/.opencode/` instead):
 
 - `plugins/alurai.ts` — OpenCode server plugin. On load it registers:
-  - the `/run-flow` command (with leading `--save-output` flags; `--` ends
-    flag parsing), and
+  - the `/run-flow` command (with leading `--flow <path>` / `--flow=<path>` and
+    `--save-output` flags; `--` ends flag parsing), and
   - the `alurai_run` tool used by the current chat agent to invoke `alurai`.
 
-Each `/run-flow` command stores a pending request (`input`, `save_output`,
-10-minute expiry) keyed by the chat session. The `alurai_run` tool consumes
-that request once and ignores the arguments supplied by the model.
+Each `/run-flow` command stores a pending request (`input`, optional `flow`,
+`save_output`, 10-minute expiry) keyed by the chat session. The `alurai_run`
+tool consumes that request once and ignores the arguments supplied by the model
+(including any `flow` field the model might invent).
 
 The plugin spawns `alurai run -parent-session <chat-session-id> -dir .` (plus
-`-save-output` only when requested) in the project directory, passes the input
-as one `-input` argument (no shell), and sends `SIGINT` to `alurai` when the
-tool is canceled.
+`-flow <path>` only when `--flow` was given, and `-save-output` only when
+requested) in the project directory, passes the input as one `-input` argument
+and the flow path as a separate `-flow` argument (direct argv, no shell), and
+sends `SIGINT` to `alurai` when the tool is canceled.
+
+After upgrading the `alurai` binary, reinstall the plugin with
+`alurai install-command -force` (add `-global` for a global install) and reload
+OpenCode so the new `--flow` parsing is active. Older plugins treat `--flow ...`
+as literal input and run the default/global flow.
 
 OpenCode discovers project plugins under `.opencode/plugins/` and global
 plugins under `~/.config/opencode/plugins/` (or `$XDG_CONFIG_HOME/opencode/plugins/`).
@@ -494,29 +605,49 @@ template (user-modified files are left in place with a note). Run
 `opencode reload` (or `/reload`) after installing so the plugin and its
 `/run-flow` command are loaded.
 
-### What happens on `/run-flow [--save-output] <input>`
+### What happens on `/run-flow [--flow ...] [--save-output] <input>`
 
-Leading `--save-output` flags immediately after `/run-flow` enable artifact
-saving for that run (flags may repeat; `--` ends flag parsing); without a
-leading flag, nothing is written under `.alurai/runs/`. A later occurrence
-(for example `/run-flow about --save-output tokens`) or anything after `--`
-stays part of the input.
+Leading flags immediately after `/run-flow` are parsed:
+
+- `--flow <value>` or `--flow=<value>` (aliases `-flow`/`-flow=`) selects the
+  flow file for this run: a bare filename is searched in project then global
+  `flows/`, a path is relative to the project directory, or absolute. If
+  repeated, the last value wins.
+- `--save-output` enables artifact saving for that run (may repeat).
+- Flags may be combined in any order.
+
+`--` ends flag parsing and leaves the rest as literal input. Without a leading
+flag or `--`, a later `--flow` or `--save-output` (for example
+`/run-flow about --save-output tokens`) stays part of the input. An incomplete
+`--flow` (no value, or `--flow=`) is rejected with an error before any
+synthetic prompt is sent or `alurai` is spawned. Paths with spaces are not
+supported reliably in chat because there is no shell quoting parser; use the
+terminal for those.
+
+If no `--flow` is given, the project `.alurai/flows/flow.yaml` (then legacy
+`.alurai/flow.yaml`, then the global fallback) is used. Before sending the
+synthetic prompt the plugin runs `alurai validate`; a missing, unreadable,
+non-regular, or invalid flow is rejected immediately with an error and no
+synthetic prompt, model turn, step, or run folder. `--flow` never falls back to
+the default flow when the selected file fails.
 
 1. `/run-flow` appears in OpenCode's command menu as a plugin-registered
    command. Running it keeps the **current agent** (Build, Plan, etc.); there is
    no extra runner agent and no agent switch.
-2. The plugin command handler parses leading flags in a loop (`--save-output`,
-   repeatable; `--` ends flag parsing) directly after `/run-flow` and submits
-   a hidden synthetic prompt to the current session. Its transcript label is exactly what the user typed
-   (`/run-flow ...`), while its instruction text is hidden from the chat. It
-   tells the current agent to call the plugin tool `alurai_run` once. The
-   parsed `input` and `save_output` are stored as a pending invocation for that
-   session (10-minute expiry), not left to the model to forward.
+2. The plugin command handler parses leading flags in a loop (`--flow <path>`,
+   `--flow=<path>`, `--save-output`; `--` ends flag parsing) directly after
+   `/run-flow` and submits a hidden synthetic prompt to the current session. Its
+   transcript label is exactly what the user typed (`/run-flow ...`), while its
+   instruction text is hidden from the chat. It tells the current agent to call
+   the plugin tool `alurai_run` once. The parsed `input`, optional `flow`, and
+   `save_output` are stored as a pending invocation for that session
+   (10-minute expiry), not left to the model to forward.
 3. The current agent calls `alurai_run`; the tool consumes the pending
    invocation once, ignoring model-supplied arguments, then spawns `alurai run
-   -parent-session <chat-session> -dir .` (plus `-save-output` when requested)
-   and passes non-empty input as a separate `-input` argument (direct argv, no
-   shell quoting; empty input omits `-input`).
+   -parent-session <chat-session> -dir .` (plus `-flow <path>` when selected and
+   `-save-output` when requested) and passes non-empty input as a separate
+   `-input` argument (direct argv, no shell quoting or expansion; empty input
+   omits `-input`).
 4. Alurai's deterministic engine validates the flow and runs each step
    sequentially. In this mode the OpenCode harness uses `opencode api` to:
    - create a native child session with `parentID` = the chat session and title
@@ -552,72 +683,121 @@ Requirements and limitations:
   invokes `alurai_run`, relays its report, and stays on its own agent.
 - The command uses Alurai's defaults: `-dir .` (the session's project directory),
   no per-step timeout (`-timeout 0`), log level `info`, artifacts **not saved**
-  (use leading `--save-output` to save them), and the project's
-  `.alurai/flow.yaml` or global fallback. For other flags (for example
-  `-timeout 20m`, `-log-level debug`, or a different flow file), use the
+  (use leading `--save-output` to save them), and the selected leading `--flow`
+  file or, if omitted, the project's `.alurai/flows/flow.yaml` (legacy
+  `.alurai/flow.yaml`) or global flow fallback.
+  For other flags (for example `-timeout 20m`, `-log-level debug`), use the
   terminal or `alurai run -parent-session <id>` directly.
-- Alurai stays generic: the installed plugin reads the current project's
-  `.alurai/flow.yaml`; nothing is tied to a specific example project.
+- Alurai stays generic: the installed plugin reads the selected flow file (or
+  the current project's `.alurai/flows/flow.yaml` / legacy `.alurai/flow.yaml`);
+  nothing is tied to a specific example project.
+- The plugin binds the selected flow **path**, not its contents. If the file
+  changes before `alurai_run` executes, the updated file runs; paths outside
+  the project and symlinks are followed. With `--save-output`, the selected
+  flow's full contents are copied to the run's `flow.yaml` snapshot and its
+  absolute path is recorded in `run.json` and the logs (the chat report still
+  prints only `flow: <name>`). Treat flow files as trusted
+  code/configuration; this feature is not a sandbox.
+- Do not combine old plugin versions with `--flow` expectations: after
+  upgrading, run `alurai install-command -force` and reload OpenCode.
 
 ## Flow resolution
 
 | Invocation | Flow file used |
 |---|---|
-| `alurai run ... flow.yaml` (argument given) | that argument path, relative to the shell cwd; `-dir` still controls OpenCode's cwd and the artifacts root |
-| `alurai run` without argument | `<dir>/.alurai/flow.yaml`, then global fallback; `<dir>` is `-dir` (default `.`) |
-| `alurai validate` without argument | `<cwd>/.alurai/flow.yaml`, then global fallback |
-| global fallback | `$XDG_CONFIG_HOME/opencode/alurai/flow.yaml` if `XDG_CONFIG_HOME` is set; otherwise `~/.config/opencode/alurai/flow.yaml` |
+| `alurai run ... -flow <name>` (bare filename) | searched in `<dir>/.alurai/flows/<name>` first, then the global alurai `flows/` directory (legacy project/global locations are later fallbacks); normalized to an absolute path; **no** fallback to the default `flow.yaml` |
+| `alurai run ... -flow <path>` / `-flow=<path>` | that path, relative to `-dir` (project root) or absolute; normalized to an absolute path; tried exactly with no fallback |
+| `alurai validate -flow <name>` (bare filename) | searched in `<cwd>/.alurai/flows/<name>` first, then the global alurai `flows/` directory; normalized to an absolute path |
+| `alurai validate -flow <path>` / `-flow=<path>` | that path, relative to the current working directory or absolute; normalized to an absolute path; tried exactly with no fallback |
+| `alurai run ... flow.yaml` (positional argument) | that argument path, relative to the shell cwd, kept as-is; `-dir` still controls OpenCode's cwd and the artifacts root |
+| `alurai validate flow.yaml` (positional argument) | that argument path, relative to the shell cwd, kept as-is |
+| `alurai run` without `-flow` or argument | `<dir>/.alurai/flows/flow.yaml`, then legacy `<dir>/.alurai/flow.yaml`, then global flows fallback; `<dir>` is `-dir` (default `.`) |
+| `alurai validate` without `-flow` or argument | `<cwd>/.alurai/flows/flow.yaml`, then legacy `<cwd>/.alurai/flow.yaml`, then global flows fallback |
+| global flow locations | `$XDG_CONFIG_HOME/opencode/alurai/flows/flow.yaml` (or `~/.config/opencode/alurai/flows/flow.yaml`), then legacy `.../alurai/flow.yaml` |
 
 Some usage notes:
 
-- `validate` has no `-dir` flag; without a file argument it resolves relative to
-  the current working directory. To validate a project flow from elsewhere, pass
-  the file path: `alurai validate /path/to/project/.alurai/flow.yaml`.
+- **Positional vs flag.** The legacy positional `[flow.yaml]` is relative to
+  the shell cwd and kept as-is. The `-flow` flag accepts a bare filename
+  (searched in project `.alurai/flows/` then global `flows/`, alongside legacy
+  locations) or a path relative to the project root (`-dir` for `run`, cwd for
+  `validate`) or absolute, normalized to an absolute path.
+  Passing both `-flow` and a positional flow file is invalid usage (exit code
+  `2`); `-flow` with an empty value or missing value is also exit code `2`.
+  If `-flow` is repeated, the last value wins. Flags must precede the optional
+  positional argument (Go `flag` behavior).
+- **Failure does not fall back to the default flow.** When `-flow` is given and
+  a bare filename is not found after both project and global stages, or a path
+  does not exist, is a directory or other non-regular file, cannot be read, or
+  fails validation, `run`/`validate` exit `1` with an error naming the resolved
+  path/search candidates and cause (for a missing bare filename it also lists
+  available flow files). The default `flow.yaml` is never used as a fallback,
+  and no Alurai model call, step, or run folder is created.
+- **Outside the project is allowed.** Absolute paths, paths with `..`, and
+  symlinks to regular files are accepted; there is no sandbox. A selected file
+  must be a regular readable file. With `-save-output`, its bytes are copied to
+  the run snapshot `flow.yaml` and `run.json.flow_path` (and log `flow_path`)
+  records the resolved absolute path. The report still prints `flow: <name>`
+  from the YAML; give each flow file a unique `name` and use `flow_path` /
+  `flow.yaml` snapshot for audit.
+- `validate` has no `-dir` flag; `-flow` and a positional file argument resolve
+  relative to the current working directory. To validate a project flow from
+  elsewhere, pass the file path:
+  `alurai validate /path/to/project/.alurai/flows/flow.yaml` or
+  `alurai validate -flow /path/to/project/.alurai/flows/bugfix.yaml`.
 - `validate` never calls OpenCode/LLM and never creates files under
   `.alurai/runs/`.
-- Install a global flow when a project has no `.alurai/flow.yaml`. Use
-  `~/.config/opencode/alurai/flow.yaml` when `XDG_CONFIG_HOME` is unset:
+- Install a global flow when a project has no `.alurai/flows/flow.yaml`. Use
+  `~/.config/opencode/alurai/flows/flow.yaml` when `XDG_CONFIG_HOME` is unset:
 
   ```bash
-  mkdir -p ~/.config/opencode/alurai
-  cp /path/to/project/.alurai/flow.yaml ~/.config/opencode/alurai/flow.yaml
+  mkdir -p ~/.config/opencode/alurai/flows
+  cp /path/to/project/.alurai/flows/flow.yaml ~/.config/opencode/alurai/flows/flow.yaml
   alurai run -dir /path/to/project -input "shopping cart feature"
   ```
 
   If `XDG_CONFIG_HOME` is set, use
-  `$XDG_CONFIG_HOME/opencode/alurai/flow.yaml` instead:
+  `$XDG_CONFIG_HOME/opencode/alurai/flows/flow.yaml` instead:
 
   ```bash
-  mkdir -p "$XDG_CONFIG_HOME/opencode/alurai"
-  cp /path/to/project/.alurai/flow.yaml "$XDG_CONFIG_HOME/opencode/alurai/flow.yaml"
+  mkdir -p "$XDG_CONFIG_HOME/opencode/alurai/flows"
+  cp /path/to/project/.alurai/flows/flow.yaml "$XDG_CONFIG_HOME/opencode/alurai/flows/flow.yaml"
   alurai run -dir /path/to/project -input "shopping cart feature"
   ```
 
 ## CLI reference
 
 ```text
-alurai validate [flow.yaml]
-alurai run [-input string] [-dir string] [-timeout duration] [-harness string] [-bin string] [-log-level string] [-parent-session string] [-save-output] [flow.yaml]
+alurai validate [-flow string] [flow.yaml]
+alurai run [-input string] [-dir string] [-timeout duration] [-harness string] [-bin string] [-log-level string] [-parent-session string] [-save-output] [-flow string] [flow.yaml]
 alurai install-command [-dir string] [-global] [-force]
 ```
 
 **Important:** because Go's `flag` package is used, flags must come **before**
 the optional flow file argument. Correct:
 `alurai run -input "..." flow.yaml`; incorrect:
-`alurai run flow.yaml -input "..."`.
+`alurai run flow.yaml -input "..."`. `-flow` cannot be combined with the
+positional `flow.yaml` argument; use one or the other.
 
 `run` flags:
 
 | Flag | Default | Meaning |
 |---|---|---|
 | `-input` | `""` | Value for `{{ .Input }}` |
-| `-dir` | `.` | Project root; OpenCode runs here and (with `-save-output`) `.alurai/runs/` is created here. Must exist and be a directory |
+| `-dir` | `.` | Project root; OpenCode runs here and (with `-save-output`) `.alurai/runs/` is created here. Must exist and be a directory. Relative `-flow` paths resolve against this directory |
 | `-timeout` | `0` | Per-step timeout; `0` disables it (no deadline); negative is invalid |
 | `-harness` | `opencode` | Harness to use; MVP only supports `opencode` |
 | `-bin` | `opencode` | Path/name of the OpenCode executable |
 | `-log-level` | `info` | `debug\|info\|warn\|error` for `alurai.log.jsonl` (written only with `-save-output`); other values = exit 2 |
 | `-parent-session` | `""` | OpenCode parent session ID; runs each step as a native child session via `opencode api` instead of `opencode run` (used by `/run-flow`) |
 | `-save-output` | `false` | Save run artifacts under `.alurai/runs/<run-id>/` (flow snapshot, `run.json`, artifacts, log). When false, nothing is written under `.alurai/runs/` and reports show `artifacts: not saved` |
+| `-flow` | `""` | Select the flow: bare filename (e.g. `ringkas-dokumen.yaml`) is searched in `<dir>/.alurai/flows/` then global `flows/`; a path resolves relative to `-dir` or absolute; never falls back to default `flow.yaml`; cannot be combined with positional `flow.yaml`; empty value invalid; repeated flag uses last value |
+
+`validate` flags:
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `-flow` | `""` | Select the flow: bare filename is searched in `.alurai/flows/` then global `flows/`; a path resolves relative to the current directory or absolute; never falls back to default `flow.yaml`; cannot be combined with positional `flow.yaml`; empty value invalid; repeated flag uses last value |
 
 `install-command` flags:
 
@@ -678,6 +858,9 @@ jq . .alurai/runs/<run-id>/alurai.log.jsonl
 
 - **`run.json`**: run/step status, `session_id`, `exit_code`, `tool_errors`,
   duration, artifact file paths, error. Rewritten atomically after each step.
+  `flow_path` is the effective flow path: when selected with `-flow` it is the
+  resolved absolute path; default and positional invocations keep their prior
+  form. The `flow.yaml` snapshot is the selected file's bytes.
 - **`alurai.log.jsonl`**: operational log built on `log/slog` JSON handler, one
   JSON object per line with UTC RFC3339 timestamp in the `time` field, `level`,
   `msg`, `component`, `run_id`, `flow_name`, and step fields (`step_id`,
@@ -725,14 +908,20 @@ jq . .alurai/runs/<run-id>/alurai.log.jsonl
 |---|---|
 | `alurai: command not found` | Add the directory containing the built binary to `PATH`: `export PATH="/path/to/alurai/bin:$PATH"`, or for `go install` use the path printed by `command -v`/`go env GOBIN`/`go env GOPATH`; add the export to your shell profile |
 | `/run-flow` is not recognized in OpenCode | Check the plugin file exists (`~/.config/opencode/plugins/alurai.ts` or project `.opencode/plugins/alurai.ts`); run `opencode reload`; install with `alurai install-command` / `-global`; remove any old command/agent templates with `alurai install-command -force` |
+| `/run-flow -flow ...` / `--flow ...` is treated as literal input / default flow runs | The installed OpenCode plugin is older and does not parse flow flags. After upgrading the `alurai` binary, run `alurai install-command -force` (or `-global -force`) and reload OpenCode. Also remember flow flags are only recognized as leading flags; after input or `--` they are literal input. |
 | `/run-flow` says `alurai` missing / plugin tool to run error | The OpenCode plugin process cannot find the binary. Start OpenCode from a shell where `command -v alurai` succeeds or set `ALURAI_BIN=/absolute/path/to/alurai` before starting OpenCode |
 | `/run-flow` replies about `alurai_run` tool missing | The plugin `plugins/alurai.ts` is not loaded. Confirm it exists in global/project `.opencode/plugins/`, run `opencode reload`, or reload OpenCode |
 | `/run-flow` replies without running the flow | The current agent must call `alurai_run` once after the plugin's hidden prompt; retry, or use `alurai run` from the terminal for a guaranteed trigger |
 | `alurai_run` says `no pending /run-flow invocation for this session` | The agent called the tool without a bound `/run-flow` command, after the 10-minute pending expiry, or after a previous call already consumed it. Start the request with `/run-flow` again |
 | Subagent steps do not appear in the panel | Check the plugin is installed and that the flow ran with `-parent-session`; inspect the report (or `run.json` step `session_id` when `--save-output` was used) and `GET /api/session?parentID=<chat-session>` |
 | `opencode models` fails with `Managed service port ... already in use` | Another/stale OpenCode background service is holding the port; close other OpenCode instances or restart OpenCode, then retry. It is not an Alurai error |
-| `error: flow file not found; searched: ...` | You are not in the project root, `-dir` is wrong, or `.alurai/flow.yaml` does not exist. `cd` to the project root, pass `-dir`, or give an explicit flow path |
-| `error: flow "..." is invalid: ...` | Fix the YAML per the rules; run `alurai validate` to see which step is wrong |
+| `error: flow file not found; searched: ...` | No `-flow`/positional flow was given and none of the default candidates (`<dir>/.alurai/flows/flow.yaml`, legacy `<dir>/.alurai/flow.yaml`, global flow paths) exists. `cd` to the project root, pass `-dir`, or give a flow filename/path/`-flow` |
+| error: flow file "<name>" not found<br>searched:<br>&nbsp;&nbsp;- ...<br>available flows: ... | The bare filename passed to `-flow` was not found in the project flows directory or the global flows directory. Fix the filename/path; the bulleted `searched` list shows tried paths and `available flows` shows flows found in those locations |
+| `error: flow file not found: "/.../x.yaml"` / `error: flow path "..." is a directory` / `is not a regular file` | The explicit positional file or `-flow` file failed. With `-flow` there is **no** default/global fallback; check the path (relative `-flow` resolves against `-dir`, positional against shell cwd) and that it is a readable regular file. No Alurai model call, step, or run folder was created |
+| `error: -flow cannot be combined with a positional flow file argument` / `error: -flow must not be empty` | Invalid usage (exit 2). Use either `-flow <path>` or positional `[flow.yaml]`, not both; give `-flow` a non-empty value |
+| `error: flow "..." is invalid: ...` | Fix the YAML per the rules; the error names the flow file path. Run `alurai validate -flow <path>` to check a selected flow offline |
+| `/run-flow --flow` fails with `--flow requires a non-empty path` | The chat command requires a value (`--flow <path>` or `--flow=<path>`); the error is reported before any model turn or run. Paths with spaces in chat are not supported reliably; use the terminal |
+| `--flow` fails on an older `alurai` binary (`flag provided but not defined: -flow`) | Upgrade the `alurai` binary before installing the new plugin, then run `alurai install-command -force` and reload OpenCode |
 | `error: -dir directory "..." not found` / `is not a directory` | `-dir` must exist and be a directory |
 | `error: -dir cannot be used with -global` | `install-command -global` takes no project directory; omit `-dir` |
 | `error: file already exists: ...` | Use `alurai install-command -force` to overwrite the existing plugin file |
@@ -763,20 +952,23 @@ server, and a real flow, as noted in `docs/`.
 ## MVP scope
 
 Included: one ordered YAML flow, `.Input`/`.Steps.<id>.Output` templates,
-optional per-step `agent`/`model`, offline validation, an optional per-step
-timeout (`-timeout`, disabled by default; the same limit applies to every step),
-fail-fast, opt-in artifacts + `run.json` (`-save-output`, off by default), JSONL
-logs, a deterministic final report, `alurai install-command`, and the
-`/run-flow` OpenCode integration (plugin-registered `/run-flow` command and
-`alurai_run` tool, native child sessions for each step, no extra agent). In
-child-session mode, completion is detected by polling the session outcome and
-all message pages are collected.
+optional per-step `agent`/`model`, offline validation, explicit flow selection
+via `-flow <path>` on `run`/`validate` and leading `--flow <path>` /
+`--flow=<path>` on `/run-flow` (multiple flow files per project, no fallback
+when explicitly selected), an optional per-step timeout (`-timeout`, disabled
+by default; the same limit applies to every step), fail-fast, opt-in artifacts
++ `run.json` (`-save-output`, off by default), JSONL logs, a deterministic final
+report, `alurai install-command`, and the `/run-flow` OpenCode integration
+(plugin-registered `/run-flow` command and `alurai_run` tool, native child
+sessions for each step, no extra agent). In child-session mode, completion is
+detected by polling the session outcome and all message pages are collected.
 
 Not included yet (roadmap): retry, routing/loops, `shell` steps/gates, validated
 JSON output, human gates/approval via server API, tracker, dashboard,
 `config.yaml` (project-level config), separate timeout values per step, automatic
-cleanup/retention for saved runs, and custom flags/extra flows through
-`/run-flow` (besides `--save-output`).
+cleanup/retention for saved runs, a flow registry/auto-discovery or short flow
+names/aliases (`--flow bugfix`), additional `/run-flow` flags beyond `--flow`
+and `--save-output`, interactive flow pickers, and flow path sandboxing.
 
 ## Document map
 

@@ -13,7 +13,6 @@ import (
 	"time"
 
 	"alurai/internal/engine"
-	"alurai/internal/flow"
 	"alurai/internal/harness/opencode"
 	"alurai/internal/logging"
 	"alurai/internal/store/filerun"
@@ -23,7 +22,11 @@ func cmdRun(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("run", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	fs.Usage = func() {
-		_, _ = fmt.Fprintln(stderr, "Usage: alurai run [-input string] [-dir string] [-timeout duration] [-harness string] [-bin string] [-log-level string] [-parent-session string] [-save-output] [flow.yaml]")
+		_, _ = fmt.Fprintln(stderr, "Usage: alurai run [-input string] [-dir string] [-timeout duration] [-harness string] [-bin string] [-log-level string] [-parent-session string] [-save-output] [-flow string] [flow.yaml]")
+		_, _ = fmt.Fprintln(stderr, "  -flow selects a flow file: a bare filename (e.g. bugfix.yaml) is searched in")
+		_, _ = fmt.Fprintln(stderr, "  <dir>/.alurai/flows then the global alurai/flows directory; a path is resolved relative to")
+		_, _ = fmt.Fprintln(stderr, "  -dir (or absolute). A selected flow never falls back to the default flow.yaml.")
+		_, _ = fmt.Fprintln(stderr, "  It cannot be combined with a positional flow.yaml argument. Positional paths stay relative to the shell cwd.")
 	}
 
 	var (
@@ -35,6 +38,7 @@ func cmdRun(args []string, stdout, stderr io.Writer) int {
 		logLevel      string
 		parentSession string
 		saveOutput    bool
+		flowFile      string
 	)
 	fs.StringVar(&input, "input", "", "value for {{ .Input }}")
 	fs.StringVar(&dir, "dir", ".", "project root; OpenCode runs here")
@@ -44,6 +48,7 @@ func cmdRun(args []string, stdout, stderr io.Writer) int {
 	fs.StringVar(&logLevel, "log-level", "info", "log level: debug|info|warn|error")
 	fs.StringVar(&parentSession, "parent-session", "", "OpenCode parent session ID for native child sessions")
 	fs.BoolVar(&saveOutput, "save-output", false, "save run artifacts and logs under .alurai/runs/<run-id>/")
+	fs.StringVar(&flowFile, "flow", "", "flow filename (searched in project then global alurai/flows) or path relative to -dir/absolute; no default-flow fallback")
 
 	if err := fs.Parse(args); err != nil {
 		return 2
@@ -51,6 +56,22 @@ func cmdRun(args []string, stdout, stderr io.Writer) int {
 	rest := fs.Args()
 	if len(rest) > 1 {
 		_, _ = fmt.Fprintln(stderr, "error: too many arguments")
+		fs.Usage()
+		return 2
+	}
+	flowSet := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "flow" {
+			flowSet = true
+		}
+	})
+	if flowSet && len(rest) == 1 {
+		_, _ = fmt.Fprintln(stderr, "error: -flow cannot be combined with a positional flow file argument")
+		fs.Usage()
+		return 2
+	}
+	if flowSet && flowFile == "" {
+		_, _ = fmt.Fprintln(stderr, "error: -flow must not be empty")
 		fs.Usage()
 		return 2
 	}
@@ -88,21 +109,22 @@ func cmdRun(args []string, stdout, stderr io.Writer) int {
 	}
 
 	// Resolve and validate the flow before creating the run (no artifacts/log yet).
-	var explicit string
-	if len(rest) == 1 {
-		explicit = rest[0]
+	var flowPath string
+	if flowSet {
+		flowPath, err = resolveFlagFlowPath(flowFile, dir, globalFlowPath())
+	} else {
+		var explicit string
+		if len(rest) == 1 {
+			explicit = rest[0]
+		}
+		flowPath, err = resolveFlowPath(explicit, dir, globalFlowPath())
 	}
-	flowPath, err := resolveFlowPath(explicit, dir, globalFlowPath())
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "error: %v\n", err)
 		return 1
 	}
-	fl, err := flow.LoadFile(flowPath)
+	fl, err := loadValidatedFlow(flowPath)
 	if err != nil {
-		_, _ = fmt.Fprintf(stderr, "error: %v\n", err)
-		return 1
-	}
-	if err := flow.Validate(fl); err != nil {
 		_, _ = fmt.Fprintf(stderr, "error: %v\n", err)
 		return 1
 	}
