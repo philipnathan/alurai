@@ -95,27 +95,98 @@ steps:
 | `steps[].agent` | no | OpenCode default | passthrough string to `--agent` |
 | `steps[].model` | no | OpenCode default | `provider/model` format; see `opencode models` |
 
-## Prompt variables
+## Prompt variables and helpers
 
-Only these two data fields are available inside `prompt` templates. Templates
-use Go's `text/template` with `missingkey=error`:
+Inside `prompt` templates, Go's `text/template` with `missingkey=error` provides
+two data fields and one explicit file helper:
 
 | Variable | Type | Value | When available |
 |---|---|---|---|
 | `{{ .Input }}` | string | The `-input` flag value in the terminal, or the input text from `/run-flow`. Empty string when omitted or when `/run-flow` is used without input. | Every step |
 | `{{ .Steps.<id>.Output }}` | string | The assistant text output of an earlier step whose `id` is `<id>`. Replace `<id>` with that step's id (for example `{{ .Steps.plan.Output }}`). | Only steps after `<id>` |
+| `{{ .File "path" }}` | string | The literal content of the explicitly named file (see [Including files in prompts](#including-files-in-prompts-file)). | Every step |
 
 - Forward references, self-references, or unknown ids are rejected during
   `validate` / render.
 - `.Steps` is a map of previously completed steps; there are no other
   built-in variables (no environment variables, run metadata, or arbitrary
   fields). Standard Go `text/template` control syntax works.
-- Literal `{{` must be escaped as `{{ "{{" }}`.
+- Literal `{{` in the flow prompt must be escaped as `{{ "{{" }}`.
+
+## Including files in prompts (`.File`)
+
+Use `{{ .File "path" }}` inside `steps[].prompt` to include an explicitly named
+rule file (for example `docs/logging.md` or `docs/lint.md`) deterministically
+in that step's prompt:
+
+```yaml
+name: implement-with-rules
+steps:
+  - id: implement
+    type: agent
+    prompt: |
+      Follow these repository rules while implementing the request:
+
+      {{ .File "docs/logging.md" }}
+      {{ .File "docs/lint.md" }}
+
+      Request:
+      {{ .Input }}
+```
+
+Details:
+
+- `.File` is only interpreted inside `steps[].prompt`. Other fields (`name`,
+  `id`, `agent`, `model`, etc.) are plain strings and are not templates.
+- The argument must be a single non-empty string literal path, called directly
+  as `{{ .File "path" }}`. Forms such as `{{ .File }}`, `{{ .File "" }}`,
+  `{{ .File .Input }}`, `{{ .File.X }}`, `{{ .File "a" "b" }}`, or access
+  through a variable/chain receiver such as `{{ $.File ... }}`,
+  `{{ $d.File ... }}`, or `{{ (.).File ... }}` are rejected with a clear
+  validation error.
+- A prompt may include any number of `.File` actions, including the same file
+  more than once; each occurrence is replaced at its exact position. The file
+  for each occurrence is read while the step prompt is rendered.
+- Relative paths resolve against the **project root**, never against the
+  directory containing the flow YAML: `-dir` for `alurai run` (the current
+  directory is not used when `-dir` is given), and the current working
+  directory for `alurai validate`. Flow selection via `-flow`, a positional
+  argument, or the default flow does not change this root.
+- Absolute paths are used as-is. Paths containing `..` and paths outside the
+  project are allowed; Alurai adds no sandbox or allowlist. Symlinks are
+  followed to their final target, which must be a readable regular file.
+- Each referenced file must exist, be a regular readable file, and be at most
+  **1 MiB (1,048,576 bytes)** per file per reference. Files exactly at the limit
+  are accepted; larger files, directories, FIFOs/devices/sockets, and unreadable
+  files are rejected with an error naming the reference path and reason. There
+  is no total prompt size limit across multiple files.
+- File content is inserted **verbatim as literal data**: no trimming, no
+  newline normalization, and no re-parsing. Template syntax inside the file,
+  including `{{ .Input }}`, `{{ .Steps.<id>.Output }}`, `{{ .File "other.md" }}`,
+  or a broken `{{`, stays literal text in the final prompt. A `.File` written
+  inside a referenced file does not read another file. Use text files for rules.
+  The main-prompt escape `{{ "{{" }}` keeps working as before; included file
+  content needs no escaping because it is not evaluated. Standard whitespace
+  trim markers (`-`) around the `.File` action trim only the surrounding prompt
+  text, not the file content.
+- There is **no auto-discovery**: Alurai never globs, scans `docs/*.md`, or
+  implicitly includes repository files. Only paths written explicitly in the
+  flow are read. Repository-wide rules that must always apply to every OpenCode
+  session are still best configured through OpenCode's instructions mechanism
+  (for example `AGENTS.md` / OpenCode instruction configuration) rather than
+  relying on every flow step.
+- The flow is trusted configuration: a referenced file is sent to the model
+  through OpenCode and, with `-save-output`, stored in the rendered
+  `NN_<id>.prompt.txt` artifact. Do not reference secrets or untrusted files,
+  and treat `.alurai/runs/` as sensitive local data.
 
 ## Validation rules
 
 - YAML is decoded strictly: unknown fields are rejected; only one YAML document
   is allowed.
+- `validate` reads and checks every file referenced by `.File` in every step,
+  without calling OpenCode or a model and without creating run artifacts. It
+  uses the current working directory as the project root for relative paths.
 - `validate` does **not** check whether `agent`/`model` exist in OpenCode, and
   does not check permissions. Those are only discovered during `run`.
 - If `agent`/`model` are omitted, OpenCode uses its configured default agent and

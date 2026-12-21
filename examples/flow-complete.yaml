@@ -1,6 +1,17 @@
 # Complete example of every flow field currently supported by Alurai.
 # Remove `agent` / `model` to use OpenCode's default agent and model, or set
 # them to values that exist in your OpenCode environment (see `opencode models`).
+#
+# Optional: include a repository rules file inside a prompt with:
+#   prompt: |
+#     Follow these rules:
+#     {{ .File "docs/rules.md" }}
+# Relative paths resolve from the project root (`-dir` for run, cwd for
+# validate); the file must be a regular readable file of at most 1 MiB
+# (1,048,576 bytes). Content is inserted literally and is not evaluated as a
+# template. Only paths written explicitly in the flow are read; there is no
+# auto-discovery. Rules that must always apply to every OpenCode session should
+# still be configured through OpenCode's instructions mechanism.
 version: 1
 name: plan-implement-review
 steps:

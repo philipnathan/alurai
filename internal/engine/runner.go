@@ -69,7 +69,7 @@ func (r *Runner) Run(ctx context.Context, f *flow.Flow, opts RunOptions) (RunRes
 	if opts.Timeout < 0 {
 		return result, errors.New("step timeout must not be negative")
 	}
-	if err := flow.Validate(f); err != nil {
+	if err := flow.Validate(f, opts.Dir); err != nil {
 		return result, err
 	}
 	result.FlowName = f.Name

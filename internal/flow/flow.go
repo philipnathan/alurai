@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"path/filepath"
 
 	"gopkg.in/yaml.v3"
 )
@@ -37,6 +38,30 @@ type StepOutput struct{ Output string }
 type TemplateData struct {
 	Input string
 	Steps map[string]StepOutput
+
+	projectRoot string
+	fileAccess  bool
+	files       map[string]string
+}
+
+// NewTemplateData builds the template dot with an explicit project root used to
+// resolve relative {{ .File "path" }} references. Relative roots are normalized
+// to an absolute path once here so later resolution does not depend on the
+// process working directory.
+func NewTemplateData(projectRoot, input string, steps map[string]StepOutput) TemplateData {
+	root := projectRoot
+	if root == "" {
+		root = "."
+	}
+	if abs, err := filepath.Abs(root); err == nil {
+		root = abs
+	}
+	return TemplateData{
+		Input:       input,
+		Steps:       steps,
+		projectRoot: root,
+		fileAccess:  true,
+	}
 }
 
 // Parse strictly decodes YAML (unknown fields rejected, single document only),
@@ -78,31 +103,9 @@ const MaxFlowFileBytes = 1 << 20
 // an earlier stat check cannot redirect the read to a FIFO/device or exceed the
 // size limit.
 func LoadFile(path string) (*Flow, error) {
-	file, err := openFlowFile(path)
+	data, err := readBoundedRegularFile(path, MaxFlowFileBytes)
 	if err != nil {
-		return nil, fmt.Errorf("failed to read flow file %q: %w", path, err)
-	}
-	defer file.Close()
-
-	info, err := file.Stat()
-	if err != nil {
-		return nil, fmt.Errorf("failed to read flow file %q: %w", path, err)
-	}
-	if info.IsDir() {
-		return nil, fmt.Errorf("flow path %q is a directory, not a file", path)
-	}
-	if !info.Mode().IsRegular() {
-		return nil, fmt.Errorf("flow path %q is not a regular file", path)
-	}
-	if info.Size() > MaxFlowFileBytes {
-		return nil, fmt.Errorf("flow file %q is too large (%d bytes; limit %d bytes)", path, info.Size(), MaxFlowFileBytes)
-	}
-	data, err := io.ReadAll(io.LimitReader(file, MaxFlowFileBytes+1))
-	if err != nil {
-		return nil, fmt.Errorf("failed to read flow file %q: %w", path, err)
-	}
-	if len(data) > MaxFlowFileBytes {
-		return nil, fmt.Errorf("flow file %q is too large (limit %d bytes)", path, MaxFlowFileBytes)
+		return nil, wrapFlowFileError(path, err)
 	}
 	f, err := Parse(data)
 	if err != nil {

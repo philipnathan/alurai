@@ -17,7 +17,9 @@ server, and a real flow.
 
 ## MVP scope
 
-Included: one ordered YAML flow, `.Input`/`.Steps.<id>.Output` templates,
+Included: one ordered YAML flow, `.Input`/`.Steps.<id>.Output` templates and
+explicit `{{ .File "path" }}` prompt file includes (literal content from paths
+written in the flow, 1 MiB per file),
 optional per-step `agent`/`model`, offline validation, explicit flow selection
 via `-flow <path>` on `run`/`validate` and leading `--flow <path>` /
 `--flow=<path>` on `/run-flow` (multiple flow files per project, no fallback

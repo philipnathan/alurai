@@ -24,6 +24,32 @@
   `/run-flow` child-session mode, sessions are intentionally visible as
   subagents and their IDs are stored in `run.json` when `--save-output` is used.
 
+## File includes (`.File`) and repository rules
+
+`{{ .File "path" }}` in `steps[].prompt` reads only paths explicitly written in
+the flow. There is no auto-discovery, globbing, or scanning of `docs/*.md`, and
+the content is inserted as literal data that is never evaluated again as a
+template. Relative paths resolve against the project root: `-dir` for `run`
+and the current working directory for `validate`; absolute paths and paths with
+`..` are allowed. Each file must be a regular readable file of at most 1 MiB
+(1,048,576 bytes).
+
+- Flows are trusted configuration equivalent to scripts: a flow can reference
+  any file the Alurai process can read (including absolute paths and `..`) and
+  send its content to the model. Review flow files from PRs/branches before
+  running them, and do not use untrusted flows in CI with production secrets.
+- With `-save-output`, the rendered prompt containing the file content is stored
+  in `.alurai/runs/<run-id>/NN_<id>.prompt.txt`. Treat `.alurai/runs/` as
+  sensitive local data and do not commit it (add `.alurai/runs/` to
+  `.gitignore`). `alurai.log.jsonl` never contains prompt or file content.
+- The content is data for the template engine but still text for the model:
+  untrusted repo content can act as indirect prompt injection. Only include
+  files you trust and keep OpenCode tool permissions (`allow`/`deny`) tight.
+- Rules that must always apply to every OpenCode session (not just one flow
+  step) are still best configured through OpenCode's instructions mechanism
+  (for example `AGENTS.md` / OpenCode instruction configuration). `.File` is an
+  explicit per-step include, not a repo-wide rule engine.
+
 ## Troubleshooting
 
 ### `/run-flow` in OpenCode
@@ -69,6 +95,13 @@ If `/run-flow` reports that `alurai` or the `alurai_run` tool is missing:
 | `error: flow file not found: "/.../x.yaml"` / `error: flow path "..." is a directory` / `is not a regular file` | The explicit positional file or `-flow` file failed. With `-flow` there is **no** default/global fallback; check the path (relative `-flow` resolves against `-dir`, positional against shell cwd) and that it is a readable regular file. No Alurai model call, step, or run folder was created |
 | `error: -flow cannot be combined with a positional flow file argument` / `error: -flow must not be empty` | Invalid usage (exit 2). Use either `-flow <path>` or positional `[flow.yaml]`, not both; give `-flow` a non-empty value |
 | `error: flow "..." is invalid: ...` | Fix the YAML per the rules; the error names the flow file path. Run `alurai validate -flow <path>` to check a selected flow offline |
+| `prompt file "docs/rules.md": file not found (resolved to "...")` | A `{{ .File "path" }}` reference does not exist. Check the path spelling and the resolution root: `-dir` for `run`, cwd for `validate`. Use an absolute path or a project-relative path as needed; no file was read or model called |
+| `prompt file "docs": is a directory, not a file` / `is not a regular file` | `.File` points to a directory, FIFO, device, socket, or other non-regular path. Reference a regular readable file; Alurai opens non-blocking and rejects non-regular files without hanging |
+| `prompt file "docs/secret.md": cannot be read: permission denied ...` | The Alurai process cannot read the referenced file. Fix OS permissions or choose another file; the error names the path and reason without including file content |
+| `prompt file "docs/big.md": is too large (...; limit 1048576 bytes)` | The referenced file exceeds 1 MiB (1,048,576 bytes) per file per reference. Shrink the rule file or split the rules across explicitly referenced files |
+| `invalid use of .File: ...` | The `.File` action must be `{{ .File "path" }}` with exactly one non-empty string literal inside `steps[].prompt`. Dynamic paths like `{{ .File .Input }}`, extra arguments, `.File` used as a value/field, or access through a variable/chain receiver such as `{{ $.File ... }}`, `{{ $d.File ... }}`, or `{{ (.).File ... }}` are rejected |
+| `validate` finds a file that `run` also finds, or vice versa, with different results | Relative `.File` paths resolve from cwd for `validate` but from `-dir` for `run`; flow file location and positional flow args do not change the root. Run `validate` from the same directory you pass as `-dir`, or use absolute paths |
+| `run -dir /project` fails with `file not found` although the file exists in the shell cwd | Relative `.File` paths (and relative `-flow` paths) resolve against `-dir`, not the shell cwd. Put the file under `/project` or use an absolute path |
 | `error: -dir directory "..." not found` / `is not a directory` | `-dir` must exist and be a directory |
 | `error: -dir cannot be used with -global` | `install-command -global` takes no project directory; omit `-dir` |
 | `error: file already exists: ...` | Use `alurai install-command -force` to overwrite the existing plugin file |

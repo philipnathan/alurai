@@ -88,6 +88,11 @@ filename). `-flow` cannot be combined with a positional `[flow.yaml]` argument
   elsewhere, pass the file path:
   `alurai validate /path/to/project/.alurai/flows/flow.yaml` or
   `alurai validate -flow /path/to/project/.alurai/flows/bugfix.yaml`.
+  Relative `{{ .File "path" }}` references in prompts still resolve against the
+  current working directory (the project root for `validate`), not the flow
+  file's directory; run `validate` from the project root or use absolute
+  `.File` paths when a flow references project-relative files. `run -dir
+  <project>` resolves relative `.File` paths against `-dir`.
 - `validate` never calls OpenCode/LLM and never creates files under
   `.alurai/runs/`.
 

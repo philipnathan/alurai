@@ -123,7 +123,7 @@ func cmdRun(args []string, stdout, stderr io.Writer) int {
 		_, _ = fmt.Fprintf(stderr, "error: %v\n", err)
 		return 1
 	}
-	fl, err := loadValidatedFlow(flowPath)
+	fl, err := loadValidatedFlow(flowPath, dir)
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "error: %v\n", err)
 		return 1

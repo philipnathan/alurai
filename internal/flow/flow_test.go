@@ -276,7 +276,7 @@ steps:
 		t.Run(tc.name, func(t *testing.T) {
 			f, err := Parse([]byte(tc.yaml))
 			if err == nil {
-				err = Validate(f)
+				err = Validate(f, "")
 			}
 			if len(tc.wantErrParts) == 0 {
 				if err != nil {
@@ -326,7 +326,7 @@ func TestParseStoresRawSnapshotCopy(t *testing.T) {
 }
 
 func TestValidateDefaultsAndNil(t *testing.T) {
-	if err := Validate(nil); err == nil {
+	if err := Validate(nil, ""); err == nil {
 		t.Fatal("Validate(nil) must return an error")
 	}
 
@@ -334,7 +334,7 @@ func TestValidateDefaultsAndNil(t *testing.T) {
 		Name:  "manual",
 		Steps: []Step{{ID: "plan", Prompt: "hello {{ .Input }}"}},
 	}
-	if err := Validate(f); err != nil {
+	if err := Validate(f, ""); err != nil {
 		t.Fatalf("Validate manual flow: %v", err)
 	}
 	if f.Version != 1 {
@@ -350,7 +350,7 @@ func TestValidateAllowsAgentAndModel(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Parse: %v", err)
 	}
-	if err := Validate(f); err != nil {
+	if err := Validate(f, ""); err != nil {
 		t.Fatalf("Validate: %v", err)
 	}
 	if f.Steps[1].Agent != "build" {

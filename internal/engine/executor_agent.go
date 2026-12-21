@@ -13,7 +13,7 @@ type agentExecutor struct{}
 var _ StepExecutor = (*agentExecutor)(nil)
 
 func (e *agentExecutor) Execute(ctx context.Context, env *StepEnv, step flow.Step) (StepResult, error) {
-	prompt, err := flow.Render(step.Prompt, flow.TemplateData{Input: env.Input, Steps: env.Steps})
+	prompt, err := flow.Render(step.Prompt, flow.NewTemplateData(env.Dir, env.Input, env.Steps))
 	if err != nil {
 		return StepResult{Prompt: step.Prompt}, fmt.Errorf("failed to render prompt: %w", err)
 	}

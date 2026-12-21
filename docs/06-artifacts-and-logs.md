@@ -11,8 +11,8 @@ Each saved run creates `.alurai/runs/<run-id>/` under the `-dir` project root
 
 ```text
 .alurai/runs/<run-id>/
-  flow.yaml                  # flow snapshot taken at run time
-  NN_<id>.prompt.txt         # rendered prompt for that step
+  flow.yaml                  # flow snapshot taken at run time (keeps .File templates)
+  NN_<id>.prompt.txt         # rendered prompt for that step (includes .File content)
   NN_<id>.output.txt         # step answer
   NN_<id>.events.ndjson      # terminal mode: raw OpenCode NDJSON; /run-flow child mode: collected session messages JSONL
   NN_<id>.stderr.txt         # OpenCode stderr
@@ -48,8 +48,12 @@ jq . .alurai/runs/<run-id>/alurai.log.jsonl
   `msg`, `component`, `run_id`, `flow_name`, and step fields (`step_id`,
   `step_index`, `duration_ms`, `session_id`, `exit_code`, `tool_errors`,
   `output_bytes`, etc.).
-- **Never logged**: prompt content, model output, raw NDJSON, OpenCode stderr,
-  environment variables, or credentials.
+- **Never logged**: prompt content (including content inserted by
+  `{{ .File "path" }}`), referenced file content, model output, raw NDJSON,
+  OpenCode stderr, environment variables, or credentials.
+- `NN_<id>.prompt.txt` contains the complete rendered prompt, including file
+  content read through `.File`. The `flow.yaml` snapshot keeps the original
+  flow template (`{{ .File "..." }}`), not the inserted content.
 - `run.json`, step artifacts, and `alurai.log.jsonl` may contain your project
   data; treat `.alurai/runs/` as local sensitive data and exclude it from git
   (add `.alurai/runs/` to `.gitignore`). This is one reason saving artifacts is

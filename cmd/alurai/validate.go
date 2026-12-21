@@ -64,7 +64,7 @@ func cmdValidate(args []string, stdout, stderr io.Writer) int {
 		_, _ = fmt.Fprintf(stderr, "error: %v\n", err)
 		return 1
 	}
-	f, err := loadValidatedFlow(flowPath)
+	f, err := loadValidatedFlow(flowPath, cwd)
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "error: %v\n", err)
 		return 1

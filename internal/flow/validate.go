@@ -13,8 +13,9 @@ var ErrUnsupportedStepType = errors.New("unsupported step type")
 var idPattern = regexp.MustCompile(`^[a-z][a-z0-9_]*$`)
 
 // Validate checks all YAML v1 rules, including a dry-run prompt render for each
-// step using Input "x" and output "x" for previous steps.
-func Validate(f *Flow) error {
+// step using Input "x" and output "x" for previous steps. Relative .File paths
+// resolve against projectRoot (cwd for validate, -dir for run).
+func Validate(f *Flow, projectRoot string) error {
 	if f == nil {
 		return errors.New("flow is nil")
 	}
@@ -53,7 +54,7 @@ func Validate(f *Flow) error {
 			return stepErrorf(idx, s.ID, "prompt is required")
 		}
 
-		if _, err := Render(s.Prompt, TemplateData{Input: "x", Steps: steps}); err != nil {
+		if _, err := Render(s.Prompt, NewTemplateData(projectRoot, "x", steps)); err != nil {
 			return stepErrorf(idx, s.ID, "failed to render prompt: %v", err)
 		}
 		steps[s.ID] = StepOutput{Output: "x"}

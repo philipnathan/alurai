@@ -177,12 +177,12 @@ func availableFlowNames(projectRoot, globalPath string) []string {
 
 // loadValidatedFlow loads and validates a flow file. Errors always name the
 // flow file path so the user can trace validation failures to the exact file.
-func loadValidatedFlow(path string) (*flow.Flow, error) {
+func loadValidatedFlow(path, projectRoot string) (*flow.Flow, error) {
 	fl, err := flow.LoadFile(path)
 	if err != nil {
 		return nil, err
 	}
-	if err := flow.Validate(fl); err != nil {
+	if err := flow.Validate(fl, projectRoot); err != nil {
 		return nil, fmt.Errorf("flow %q is invalid: %w", path, err)
 	}
 	return fl, nil

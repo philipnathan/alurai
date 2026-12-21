@@ -43,13 +43,13 @@ Rules:
 | Flag | Default | Meaning |
 |---|---|---|
 | `-input` | `""` | Value for `{{ .Input }}` |
-| `-dir` | `.` | Project root; OpenCode runs here and (with `-save-output`) `.alurai/runs/` is created here. Must exist and be a directory. Relative `-flow` paths resolve against this directory |
+| `-dir` | `.` | Project root; OpenCode runs here and (with `-save-output`) `.alurai/runs/` is created here. Must exist and be a directory. Relative `-flow` paths and relative `{{ .File "path" }}` references in prompts resolve against this directory |
 | `-timeout` | `0` | Per-step timeout; `0` disables it (no deadline); negative is invalid |
 | `-harness` | `opencode` | Harness to use; MVP only supports `opencode` |
 | `-bin` | `opencode` | Path/name of the OpenCode executable |
 | `-log-level` | `info` | `debug\|info\|warn\|error` for `alurai.log.jsonl` (written only with `-save-output`); other values = exit 2 |
 | `-parent-session` | `""` | OpenCode parent session ID; runs each step as a native child session via `opencode api` instead of `opencode run` (used by `/run-flow`) |
-| `-save-output` | `false` | Save run artifacts under `.alurai/runs/<run-id>/` (flow snapshot, `run.json`, artifacts, log). When false, nothing is written under `.alurai/runs/` and reports show `artifacts: not saved` |
+| `-save-output` | `false` | Save run artifacts under `.alurai/runs/<run-id>/` (flow snapshot, `run.json`, artifacts, log). Rendered `NN_<id>.prompt.txt` includes content inserted by `.File`, while `alurai.log.jsonl` never contains prompt or file content. When false, nothing is written under `.alurai/runs/` and reports show `artifacts: not saved` |
 | `-flow` | `""` | Select the flow: bare filename (e.g. `ringkas-dokumen.yaml`) is searched in `<dir>/.alurai/flows/` then global `flows/`; a path resolves relative to `-dir` or absolute; never falls back to default `flow.yaml`; cannot be combined with positional `flow.yaml`; empty value invalid; repeated flag uses last value |
 
 See [Flow resolution](05-flow-resolution.md) for the full lookup rules and
@@ -63,6 +63,20 @@ See [Flow resolution](05-flow-resolution.md) for the full lookup rules and
 
 `validate` prints `OK: "<name>", <N> step` (or `steps`) to stdout. It never
 calls OpenCode/LLM and never creates files under `.alurai/runs/`.
+
+No new CLI flags are introduced for `.File`; `validate` has no `-dir` flag. It
+resolves and reads every file referenced by
+`{{ .File "path" }}` in every step's prompt, using the current working directory
+as the project root for relative paths (even when the flow file itself is
+selected with an absolute path from another directory). Absolute paths and
+paths with `..` are allowed; each file must be a regular readable file of at
+most 1 MiB (1,048,576 bytes). A missing file, directory, non-regular file,
+unreadable file, oversized file, or invalid `.File` form makes `validate` exit
+with code `1` and an error naming the flow, step, reference path, and reason,
+without creating any run artifacts.
+
+`run` uses `-dir` as the project root for relative `.File` references and reads
+each referenced file again when each step prompt is rendered.
 
 ## `install-command` flags
 

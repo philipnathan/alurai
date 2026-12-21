@@ -37,7 +37,10 @@ alurai run -dir /path/to/project -input "shopping cart feature"
 
 A relative `-flow` path resolves against the project root (`-dir`), not the
 shell's current directory. An absolute path or a path outside the project (for
-example via `..`) is also accepted because you chose it explicitly:
+example via `..`) is also accepted because you chose it explicitly. Relative
+`{{ .File "path" }}` references inside prompts also resolve against `-dir`
+(whereas `alurai validate` resolves them against its current working
+directory), regardless of where the flow YAML file lives:
 
 ```bash
 alurai run -dir /path/to/project -flow ringkas-dokumen.yaml -input "ringkas dokumen"
@@ -52,9 +55,23 @@ optional.
 ## How a run works
 
 1. You write a flow in `.alurai/flows/flow.yaml` at the root of your project.
-2. `alurai validate` checks the YAML, step rules, and templates **without**
-   calling a model.
-3. `alurai run` executes the steps one by one:
+2. `alurai validate` checks the YAML, step rules, templates, and every file
+   referenced by `{{ .File "path" }}` in the prompt **without** calling a model
+   or creating run artifacts. Relative `.File` paths resolve against the
+   current working directory for `validate`.
+3. `alurai run` validates the flow first (using `-dir` as the project root for
+   relative `.File` paths) and executes the steps one by one. Each step prompt
+   is rendered when that step starts, and every `.File` reference is read again
+   at that moment; validation is not a snapshot. If a referenced file was
+   changed to a new valid content, the step uses the latest content. If it was
+   deleted, replaced by a directory/non-regular file, made unreadable, or grows
+   beyond the 1 MiB (1,048,576 byte) limit before the step is rendered, that
+   step fails before the agent harness is called, the remaining steps do not
+   run, and the error names the reference path and reason. With `-save-output`
+   the rendered `NN_<id>.prompt.txt` includes the inserted file content; the
+   operational `alurai.log.jsonl` never contains prompt or file content. Without
+   `-save-output`, no `.alurai/runs/` folder is created.
+4. Each step then runs:
    - **terminal mode** (default): each step runs through
      `opencode run --format json --archived`;
    - **OpenCode child-session mode** (`-parent-session`, used by `/run-flow`):
@@ -63,11 +80,13 @@ optional.
      message pages, linked to the chat session with `parentID`.
    Each step's output is passed into the next step's prompt; the first failure
    stops the remaining steps.
-4. A deterministic final report is printed to stdout and progress goes to
+5. A deterministic final report is printed to stdout and progress goes to
    stderr. With `-save-output`, Alurai creates `.alurai/runs/<run-id>/` and
    stores the flow snapshot, `run.json`, the operational log, and four artifact
    files per attempted step; without it, nothing is written under
-   `.alurai/runs/`.
+   `.alurai/runs/`. Prompt artifacts (`NN_<id>.prompt.txt`) can contain project
+   file content inserted via `.File`; treat `.alurai/runs/` as sensitive local
+   data and keep it out of git.
 
 `run` is synchronous: there is no background job or daemon. `SIGINT`/`SIGTERM`
 (`Ctrl+C`), tool cancellation, or an optional per-step `-timeout` cancel the
