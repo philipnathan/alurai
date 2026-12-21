@@ -1,0 +1,140 @@
+# Run flows from the terminal
+
+This page covers terminal execution. For `/run-flow` in OpenCode chat, see
+[Use Alurai in OpenCode chat](04-using-in-opencode.md). For the full list of
+flags and defaults, see [CLI reference](07-cli-reference.md).
+
+## Quick run
+
+From your project root (after [installing](01-install.md) and writing a flow):
+
+```bash
+cd /path/to/project
+alurai validate
+alurai run -input "shopping cart feature"
+```
+
+Or without input:
+
+```bash
+alurai run
+```
+
+`alurai run` is synchronous: it prints progress to stderr and the deterministic
+report to stdout. By default it does **not** save run artifacts; add
+`-save-output` to write `.alurai/runs/<run-id>/` (flow snapshot, `run.json`,
+logs, and prompt/output/events/stderr files per step):
+
+```bash
+alurai run -input "shopping cart feature" -save-output
+```
+
+To run from another directory, point `-dir` at the project root:
+
+```bash
+alurai run -dir /path/to/project -input "shopping cart feature"
+```
+
+A relative `-flow` path resolves against the project root (`-dir`), not the
+shell's current directory. An absolute path or a path outside the project (for
+example via `..`) is also accepted because you chose it explicitly:
+
+```bash
+alurai run -dir /path/to/project -flow ringkas-dokumen.yaml -input "ringkas dokumen"
+alurai run -dir /path/to/project -flow .alurai/flows/bugfix.yaml -input "perbaiki login timeout"
+alurai run -dir /path/to/project -flow /shared/flows/review.yaml -input "review changes" -save-output
+```
+
+See [Flow resolution](05-flow-resolution.md) for bare-filename vs path rules.
+If you only need terminal/CI usage, you can stop here; the `/run-flow` plugin is
+optional.
+
+## How a run works
+
+1. You write a flow in `.alurai/flows/flow.yaml` at the root of your project.
+2. `alurai validate` checks the YAML, step rules, and templates **without**
+   calling a model.
+3. `alurai run` executes the steps one by one:
+   - **terminal mode** (default): each step runs through
+     `opencode run --format json --archived`;
+   - **OpenCode child-session mode** (`-parent-session`, used by `/run-flow`):
+     each step creates a native OpenCode child session via `opencode api`,
+     prompts it, polls the session outcome until it finishes, and collects all
+     message pages, linked to the chat session with `parentID`.
+   Each step's output is passed into the next step's prompt; the first failure
+   stops the remaining steps.
+4. A deterministic final report is printed to stdout and progress goes to
+   stderr. With `-save-output`, Alurai creates `.alurai/runs/<run-id>/` and
+   stores the flow snapshot, `run.json`, the operational log, and four artifact
+   files per attempted step; without it, nothing is written under
+   `.alurai/runs/`.
+
+`run` is synchronous: there is no background job or daemon. `SIGINT`/`SIGTERM`
+(`Ctrl+C`), tool cancellation, or an optional per-step `-timeout` cancel the
+active step context. In terminal mode `opencode` receives `SIGINT` as a process
+group so its session and tool shells are interrupted (forced exit after the
+5-second `WaitDelay`). In child-session mode Alurai calls the child session's
+`/interrupt` endpoint. In `/run-flow` mode, canceling the wrapper kills the
+`alurai` process and propagates the interruption to the running child session.
+
+## Example final reports
+
+Successful run with `-save-output` (`alurai run` stdout, exit code `0`):
+
+```text
+status: succeeded
+run_id: 20261220T125249Z-cc20714e
+flow: hello
+steps: greet=succeeded
+artifacts: .alurai/runs/20261220T125249Z-cc20714e/
+output:
+hello from shopping cart feature
+```
+
+Without `-save-output` (the default), the only difference is the artifacts
+line — no run folder is created:
+
+```text
+artifacts: not saved
+```
+
+Failed run with `-save-output` (`alurai run` stdout, exit code `1`; stderr also
+gets the `detail:` line):
+
+```text
+status: failed
+run_id: 20261220T125335Z-8c8fd825
+flow: hello
+steps: greet=failed
+failed_step: greet
+error: step #1 "greet": opencode exited with code 1: Model unavailable: fake/missing-model
+artifacts: .alurai/runs/20261220T125335Z-8c8fd825/
+```
+
+Without `-save-output`, failure reports use `artifacts: not saved` and stderr
+has no `detail:` line (there is no log file).
+
+Suppose OpenCode only writes the failure to stderr instead of emitting an error
+event; then the `error:` line uses `; stderr: <detail>` instead of `: <detail>`.
+
+When artifacts are saved, report paths follow the `-dir` value exactly as given:
+with the default `-dir .` the report shows relative paths such as
+`.alurai/runs/<run-id>/`; with `-dir /path/to/project` it shows absolute paths
+such as `/path/to/project/.alurai/runs/<run-id>/`. The same applies to the
+`detail:` line printed to stderr on failure.
+
+## Report and exit semantics
+
+- `validate` prints `OK: "<name>", <N> step` (or `steps`) to stdout.
+- On a successful `run`, `output:` contains only the **last step's** output. All
+  step outputs are in the `NN_<id>.output.txt` files when artifacts are saved.
+- A failed run still prints the deterministic report to stdout. With
+  `-save-output`, it also prints `detail: <...>/alurai.log.jsonl` to stderr;
+  without it, the report says `artifacts: not saved` and there is no `detail:`
+  line.
+- If a run fails before a run is created (for example flow not found/invalid or
+  bad flags), stdout is empty and the error only goes to stderr.
+- Exit codes are listed in [CLI reference](07-cli-reference.md#exit-codes).
+
+Artifacts and log file details are in
+[Artifacts and logs](06-artifacts-and-logs.md).

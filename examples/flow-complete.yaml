@@ -1,0 +1,36 @@
+# Complete example of every flow field currently supported by Alurai.
+# Remove `agent` / `model` to use OpenCode's default agent and model, or set
+# them to values that exist in your OpenCode environment (see `opencode models`).
+version: 1
+name: plan-implement-review
+steps:
+  - id: plan
+    type: agent
+    prompt: |
+      Draft a short numbered implementation plan for this request:
+      {{ .Input }}
+
+      Return only the plan.
+  - id: implement
+    type: agent
+    agent: build
+    model: opencode-go/deepseek-v4.1-flash
+    prompt: |
+      Implement the following plan in the current project:
+
+      {{ .Steps.plan.Output }}
+  - id: review
+    type: agent
+    prompt: |
+      Review the implementation against the original request.
+
+      Original request:
+      {{ .Input }}
+
+      Plan:
+      {{ .Steps.plan.Output }}
+
+      Implementation:
+      {{ .Steps.implement.Output }}
+
+      Return a short review with findings and a final verdict.

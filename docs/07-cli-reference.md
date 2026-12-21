@@ -1,0 +1,84 @@
+# CLI reference
+
+```text
+alurai validate [-flow string] [flow.yaml]
+alurai run [-input string] [-dir string] [-timeout duration] [-harness string] [-bin string] [-log-level string] [-parent-session string] [-save-output] [-flow string] [flow.yaml]
+alurai install-command [-dir string] [-global] [-force]
+```
+
+## Flag syntax
+
+Alurai's CLI is built on Go's `flag` package, so every flag name accepts either
+one or two leading dashes. The examples in this guide use the single-dash style
+shown by `alurai`'s own help text, but both forms are equivalent:
+
+```bash
+alurai run -input "task" -save-output
+alurai run --input "task" --save-output
+alurai run --input="task" --save-output
+```
+
+Rules:
+
+- **Value flags** (`-input`, `-dir`, `-timeout`, `-harness`, `-bin`,
+  `-log-level`, `-parent-session`, `-flow`) accept both a space and `=`:
+  `--flow bugfix.yaml` or `--flow=bugfix.yaml`; `-input "x"` or `-input=x`.
+- **Boolean flags** (`-save-output`, `-global`, `-force`) take no separate
+  value: write `--save-output` or `-save-output`. On the CLI you may also write
+  `--save-output=true` or `--save-output=false`, but never
+  `--save-output true` (the word `true` would become a positional argument).
+- Because Go's `flag` package parses flags first, flags must come **before** the
+  optional flow file argument. Correct:
+  `alurai run -input "..." flow.yaml`; incorrect:
+  `alurai run flow.yaml -input "..."`. `-flow` cannot be combined with the
+  positional `flow.yaml` argument; use one or the other.
+- For `/run-flow` in OpenCode chat, only leading `--flow <path>`,
+  `--flow=<path>`, and bare `--save-output` are recognized (single-dash
+  `-flow`, `-flow=`, `-save-output` aliases are also accepted); `--` ends flag
+  parsing. See [Use Alurai in OpenCode chat](04-using-in-opencode.md#flag-parsing).
+  `--save-output=true` is not supported in chat.
+
+## `run` flags
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `-input` | `""` | Value for `{{ .Input }}` |
+| `-dir` | `.` | Project root; OpenCode runs here and (with `-save-output`) `.alurai/runs/` is created here. Must exist and be a directory. Relative `-flow` paths resolve against this directory |
+| `-timeout` | `0` | Per-step timeout; `0` disables it (no deadline); negative is invalid |
+| `-harness` | `opencode` | Harness to use; MVP only supports `opencode` |
+| `-bin` | `opencode` | Path/name of the OpenCode executable |
+| `-log-level` | `info` | `debug\|info\|warn\|error` for `alurai.log.jsonl` (written only with `-save-output`); other values = exit 2 |
+| `-parent-session` | `""` | OpenCode parent session ID; runs each step as a native child session via `opencode api` instead of `opencode run` (used by `/run-flow`) |
+| `-save-output` | `false` | Save run artifacts under `.alurai/runs/<run-id>/` (flow snapshot, `run.json`, artifacts, log). When false, nothing is written under `.alurai/runs/` and reports show `artifacts: not saved` |
+| `-flow` | `""` | Select the flow: bare filename (e.g. `ringkas-dokumen.yaml`) is searched in `<dir>/.alurai/flows/` then global `flows/`; a path resolves relative to `-dir` or absolute; never falls back to default `flow.yaml`; cannot be combined with positional `flow.yaml`; empty value invalid; repeated flag uses last value |
+
+See [Flow resolution](05-flow-resolution.md) for the full lookup rules and
+[Run flows from the terminal](03-running-terminal.md) for report semantics.
+
+## `validate` flags
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `-flow` | `""` | Select the flow: bare filename is searched in `.alurai/flows/` then global `flows/`; a path resolves relative to the current directory or absolute; never falls back to default `flow.yaml`; cannot be combined with positional `flow.yaml`; empty value invalid; repeated flag uses last value |
+
+`validate` prints `OK: "<name>", <N> step` (or `steps`) to stdout. It never
+calls OpenCode/LLM and never creates files under `.alurai/runs/`.
+
+## `install-command` flags
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `-dir` | `.` | Project root for project-local installation; must exist and be a directory. Cannot be combined with `-global` |
+| `-global` | `false` | Install the integration under `$XDG_CONFIG_HOME/opencode/` or `~/.config/opencode/` |
+| `-force` | `false` | Overwrite an existing plugin file and remove obsolete Alurai command/agent templates |
+
+See [Install Alurai](01-install.md#2-optional-install-the-run-flow-plugin-in-opencode)
+for when and how to run `install-command`.
+
+## Exit codes
+
+| Code | Meaning |
+|---|---|
+| `0` | Success (`validate` OK / `run` completed all steps / command installed) |
+| `1` | Validation failure, step failure, timeout, runtime/IO error, existing integration file without `-force` |
+| `2` | Invalid CLI usage (bad flag/argument, missing `-dir`, etc.) |

@@ -34,8 +34,8 @@ Validate flags:
   -flow string       select a flow file: a bare filename is searched in .alurai/flows then the global alurai/flows directory; a path is resolved relative to cwd (or absolute). A selected flow never falls back to the default flow.yaml; cannot be combined with a positional [flow.yaml]
 
 Flow resolution:
-  without -flow or [flow.yaml], Alurai uses <dir>/.alurai/flows/flow.yaml, then legacy <dir>/.alurai/flow.yaml, then the global flows directory fallback.
-  A positional [flow.yaml] is relative to the shell cwd (legacy behavior).
+  without -flow or [flow.yaml], Alurai uses <dir>/.alurai/flows/flow.yaml, then the global flows directory fallback.
+  A positional [flow.yaml] is relative to the shell cwd.
   With -flow, a bare filename is searched in project flows then global flows; a path is tried exactly. Any failure is fatal and never falls back to the default flow.yaml.
 
 Exit codes: 0 success, 1 validation/step/runtime failure, 2 invalid CLI usage.

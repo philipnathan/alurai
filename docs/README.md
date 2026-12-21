@@ -1,0 +1,37 @@
+# Alurai documentation
+
+Alurai is a small Go program that runs ordered agent steps from a YAML flow
+file through OpenCode. It works in two modes:
+
+- **Terminal** — `alurai run` runs each step through
+  `opencode run --format json --archived`.
+- **OpenCode chat** — `/run-flow` (installed as a small OpenCode plugin) runs
+  each step as a native OpenCode child session.
+
+> **Scope:** Alurai makes the **flow** deterministic, not the model. It does not
+> replace OpenCode or control how the AI reasons. Agents, models, skills, MCP
+> servers, tools, commands, and permissions still follow your OpenCode
+> configuration; Alurai validates and orders the steps, then runs each step
+> through OpenCode with those settings.
+
+## Guide
+
+| Page | What it covers |
+|---|---|
+| [Install Alurai](01-install.md) | Prerequisites, building the CLI, `PATH`, installing/upgrading the OpenCode plugin |
+| [Write flows](02-writing-flows.md) | YAML format, step fields, templates, validation rules |
+| [Run flows from the terminal](03-running-terminal.md) | `validate`, `run`, report examples, timeouts, cancellation |
+| [Use Alurai in OpenCode chat](04-using-in-opencode.md) | `/run-flow` flags, how child sessions work, limitations |
+| [Flow resolution](05-flow-resolution.md) | Default and global flow locations, `-flow` rules |
+| [Artifacts and logs](06-artifacts-and-logs.md) | `-save-output`, `run.json`, logs, inspection |
+| [CLI reference](07-cli-reference.md) | Every flag, default, and exit code |
+| [Permissions and troubleshooting](08-permissions-and-troubleshooting.md) | OpenCode permissions and fixes for common errors |
+| [Development and scope](09-development-and-scope.md) | Build/test commands, MVP scope, roadmap |
+
+## Suggested reading paths
+
+- **First terminal run:** [Install](01-install.md) → [Write flows](02-writing-flows.md) → [Run from the terminal](03-running-terminal.md)
+- **Use it inside OpenCode chat:** [Install](01-install.md) → [Write flows](02-writing-flows.md) → [Use in OpenCode](04-using-in-opencode.md)
+- **Looking up a flag or error:** [CLI reference](07-cli-reference.md) · [Flow resolution](05-flow-resolution.md) · [Troubleshooting](08-permissions-and-troubleshooting.md)
+
+[Back to project README](../README.md)
