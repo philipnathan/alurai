@@ -164,8 +164,21 @@ func (r *Runner) Run(ctx context.Context, f *flow.Flow, opts RunOptions) (RunRes
 			cancel()
 			execErr = normalizeStepError(ctx, stepCtxErr, execErr, opts.Timeout)
 		}
-		if execErr == nil && strings.TrimSpace(res.Output) == "" {
-			execErr = ErrEmptyOutput
+		var validatedJSON flow.JSONObject
+		if execErr == nil {
+			if schema := step.OutputSchema(); schema != nil {
+				values, verr := schema.Validate(res.Output)
+				if verr != nil {
+					execErr = verr
+				} else {
+					validatedJSON = flow.JSONObject(values)
+					if validatedJSON == nil {
+						validatedJSON = flow.JSONObject{}
+					}
+				}
+			} else if strings.TrimSpace(res.Output) == "" {
+				execErr = ErrEmptyOutput
+			}
 		}
 		finishedAt := time.Now()
 
@@ -267,7 +280,7 @@ func (r *Runner) Run(ctx context.Context, f *flow.Flow, opts RunOptions) (RunRes
 			return result, runErr
 		}
 
-		stepOutputs[step.ID] = flow.StepOutput{Output: res.Output}
+		stepOutputs[step.ID] = flow.StepOutput{Output: res.Output, JSON: validatedJSON}
 		lastOutput = res.Output
 	}
 

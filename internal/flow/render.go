@@ -5,9 +5,42 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"regexp"
+	"sort"
+	"strings"
 	"text/template"
 	"text/template/parse"
 )
+
+var (
+	templateExecPrefix = regexp.MustCompile(`^template: ([^:]+):(\d+)(?::(\d+))?: executing `)
+	templateMissingKey = regexp.MustCompile(`^template: ([^:]+):(\d+)(?::(\d+))?: executing "[^"]*" at <[^>]*>: map has no entry for key "([A-Za-z0-9_-]+)"$`)
+)
+
+// safeTemplateExecError converts a text/template execution error into a safe
+// diagnostic. Runtime errors can include evaluated model values (for example
+// "range can't iterate over <value>"), so only the template name/position and
+// a fixed set of author-controlled missing-key diagnostics are preserved.
+func safeTemplateExecError(err error) error {
+	msg := err.Error()
+	if m := templateMissingKey.FindStringSubmatch(msg); m != nil {
+		return fmt.Errorf("template %q execution failed at line %s, column %s: map has no entry for key %q", m[1], m[2], m[3], m[4])
+	}
+	if strings.Contains(msg, "error calling index: invalid use of .JSON:") {
+		return errors.New("invalid use of .JSON: field is not available in validated JSON output")
+	}
+	if strings.Contains(msg, "invalid use of .File: referenced path was not loaded for this render") {
+		return errors.New("invalid use of .File: referenced path was not loaded for this render")
+	}
+	if m := templateExecPrefix.FindStringSubmatch(msg); m != nil {
+		line, col := m[2], m[3]
+		if col == "" {
+			col = "0"
+		}
+		return fmt.Errorf("template %q execution failed at line %s, column %s", m[1], line, col)
+	}
+	return errors.New("template execution failed")
+}
 
 // File returns the content of a file previously validated and loaded for the
 // current render. It never reads the filesystem itself.
@@ -32,13 +65,16 @@ func (d TemplateData) File(path string) (string, error) {
 // loaded contents are returned by the .File method as literal string data, so
 // template delimiters inside the referenced file are never evaluated.
 func Render(tmpl string, data TemplateData) (string, error) {
-	t, err := template.New("prompt").Option("missingkey=error").Parse(tmpl)
+	t, err := template.New("prompt").Funcs(template.FuncMap{"index": safeIndex}).Option("missingkey=error").Parse(tmpl)
 	if err != nil {
 		return "", err
 	}
 
 	refs, err := validateFileActions(t)
 	if err != nil {
+		return "", err
+	}
+	if err := validateJSONActions(t, data); err != nil {
 		return "", err
 	}
 
@@ -63,7 +99,7 @@ func Render(tmpl string, data TemplateData) (string, error) {
 	}
 	var buf bytes.Buffer
 	if err := t.Execute(&buf, data); err != nil {
-		return "", err
+		return "", safeTemplateExecError(err)
 	}
 	return buf.String(), nil
 }
@@ -135,7 +171,9 @@ func chainSelectsFile(c *parse.ChainNode) bool {
 func validateFileActions(t *template.Template) ([]string, error) {
 	var refs []string
 	seen := make(map[string]bool)
-	for _, tt := range t.Templates() {
+	templates := t.Templates()
+	sort.Slice(templates, func(i, j int) bool { return templates[i].Name() < templates[j].Name() })
+	for _, tt := range templates {
 		if tt.Tree == nil || tt.Tree.Root == nil {
 			continue
 		}

@@ -50,6 +50,46 @@ and the current working directory for `validate`; absolute paths and paths with
   (for example `AGENTS.md` / OpenCode instruction configuration). `.File` is an
   explicit per-step include, not a repo-wide rule engine.
 
+## Validated JSON output (`.JSON`) and untrusted model data
+
+A step that declares `output: {format: json, schema: ...}` has its final
+assistant text parsed as exactly one JSON object and validated against the
+small schema subset. Values are **not sanitized**: schema validation checks
+shape/types/enum only. String fields can still contain prompt injection, ANSI
+or control characters from the model, and a valid `verdict` is only the model's
+claim, not a security guarantee. Treat all model output as untrusted data.
+
+- Only declared `required` fields are exposed to later prompts via
+  `.Steps.<id>.JSON.<field>` (or `index .Steps.<id>.JSON "field-name"` for
+  non-identifier names). Optional/undeclared fields, `.JSON` on steps without a
+  contract, self/forward references, whole-object printing/iteration/aliasing,
+  and dynamic keys fail validation and rendering with clear errors.
+- `.Steps.<id>.Output` remains the raw final text. `.JSON` values are literal
+  template data and are never evaluated as templates again.
+- Strict parsing rejects prose, markdown code fences, trailing content, a
+  second JSON value, broken/empty output, root non-objects, duplicate keys,
+  undeclared fields, missing required fields, type mismatches, and invalid
+  enum values. There is no coercion, extraction, repair, or automatic retry.
+- Alurai never adds JSON instructions to prompts; write them in the flow.
+- On validation failure the step fails fast (no following steps, exit code `1`,
+  run `failed` with `failed_step`). Error messages contain the step context,
+  root or **declared** schema field path, and reason, but never raw output,
+  JSON snippets, field values, actual types, or undeclared field names. This
+  applies to stderr, the failure report, `run.json`, and `alurai.log.jsonl`.
+- With `-save-output`, the four artifact files for a failed step are still
+  written and `NN_<id>.output.txt` keeps the raw invalid output for local
+  diagnosis; without `-save-output`, nothing is written under `.alurai/runs/`.
+- Substituted `.JSON` values appear in later prompts, `NN_<id>.prompt.txt`
+  artifacts, terminal-mode process argv, and possibly the success report (which
+  still prints the last step's output). Treat prompts, reports, and saved
+  artifacts as sensitive local data.
+- `alurai validate` validates output contracts and dry-runs `.JSON` templates
+  using deterministic sample values (`enum` first value, `string` `"x"`,
+  `number`/`integer` `0`, `boolean` `false`; optional fields excluded). It stays
+  offline: no model/OpenCode call and no `.alurai/runs/` creation.
+- Routing, loops, `goto`, retries, `type: shell`, full JSON Schema, nested
+  objects/arrays, coercion, and automatic extraction are not included.
+
 ## Troubleshooting
 
 ### `/run-flow` in OpenCode
@@ -112,9 +152,19 @@ If `/run-flow` reports that `alurai` or the `alurai_run` tool is missing:
 | Symptom | Cause / fix |
 |---|---|
 | `error: step #N "...": opencode exited with code 1: Model unavailable: ...` | Model is unavailable or misspelled; check `opencode models` or omit `model` to use OpenCode's default |
+| `invalid JSON output: missing required field "verdict"` | The step's final output was valid JSON but omitted a field listed in `output.schema.required`. Make the prompt clearly ask for the required fields and JSON-only output; there is no automatic retry or repair |
+| `invalid JSON output at root: JSON object contains a field not declared by the output schema` | The model added an undeclared field. Ask for only the declared fields; unknown field names from the model are intentionally not echoed in the error |
+| `invalid JSON output at root: invalid JSON syntax` / `expected a single JSON object` / `unexpected trailing content after JSON object` | Output was prose, a markdown code fence, broken JSON, a second value, or not a JSON object. Strict parsing accepts only one trimmed JSON object; Alurai does not extract JSON from prose or fences |
+| `invalid JSON output at field "...": expected type ...` / `value is not one of the declared enum values` | The field had the wrong JSON type (no coercion; `null` and nested objects/arrays are invalid for primitive fields), a non-integral value for `integer`, or a string not in `enum`. Fix the prompt or schema declaration; the error never prints the model value |
+| `invalid JSON output at root: duplicate field in JSON object` | The object contained a duplicate key (including escape-equivalent keys). Duplicate keys are rejected deterministically |
+| `output.format: expected "json"` or `output.schema...: unknown field ...` during `validate`/`run` | Invalid `output` contract: `format` must be `json`, root `type` must be omitted or `object`, `properties` must be non-empty with only primitive `type` (`string`, `number`, `integer`, `boolean`) and optional string `enum`, `required` must list unique declared properties, and unknown YAML fields/duplicate keys are rejected. `run` fails before creating a run, calling the model, or writing `.alurai/runs/` |
+| `invalid use of .JSON: .Steps.<id>.JSON field "note" is not a declared required output field` | Templates may reference only `required` fields of a previous step with an `output` contract. Optional/undeclared fields, `.JSON` on steps without contracts, self/forward references, whole-object access, and dynamic `index` keys are rejected at `validate` and render time rather than returning empty values |
+| `failed to render prompt: template "prompt" execution failed at line ...` | A template expression failed at runtime (for example `range` over a scalar or a removed conversion method). The diagnostic is intentionally sanitized and never contains model field values; existing `.Steps` access and `missingkey=error` messages still work |
+| `invalid template expression: printing or passing the root template data is not allowed` | Root data printed or passed at top level or inside `if` (which does not rebind dot), such as `{{ . }}`, `printf "%v" .`, or aliasing the root, would dump validated JSON and loaded `.File` contents. Access `.Input`, `.Steps.<id>.Output`, `.Steps.<id>.JSON.<required-field>`, or `.File "path"` directly instead; contextual dot inside `with`/`range` (`{{ with .Input }}{{ . }}{{ end }}`, `{{ range .Steps }}{{ . }}{{ end }}`) is allowed |
+| `invalid JSON output at root: output is empty` | A step with an `output` contract produced empty/whitespace-only text. Without a contract the older `empty agent output` error applies |
 | `error: step #N "...": empty agent output` | Model finished without any text answer; rerun with `-save-output` and check the step's `stderr.txt`/events, or try another model/prompt |
 | `error: step #N "...": step timeout exceeded: opencode did not finish within the time limit` | Only when `-timeout` was set above `0`; the step exceeded that limit. Increase `-timeout`, disable it with `0`, or split the step |
 | `step #N "...": run canceled` | The run context was interrupted (`Ctrl+C`/signal or a canceled tool); terminal mode sends `SIGINT` to OpenCode, child-session mode calls the child session's `/interrupt` endpoint |
 | `tool_errors` > 0 in `run.json` | A tool action was rejected (`ask`/deny permission); configure OpenCode permissions or adjust the prompt not to use that tool |
 | `artifacts: not saved` in the report | Normal default (`-save-output` false): no run files were written. Use `-save-output` (or `/run-flow --save-output ...`) when you want artifacts/logs, then delete old `.alurai/runs/<run-id>/` folders yourself |
-| Unexpected output/step behavior | Rerun with `-save-output -log-level debug`, then inspect `NN_<id>.prompt.txt`, `NN_<id>.output.txt`, `NN_<id>.events.ndjson`, and logs |
+| Unexpected output/step behavior | Rerun with `-save-output -log-level debug`, then inspect `NN_<id>.prompt.txt`, `NN_<id>.output.txt`, `NN_<id>.events.ndjson`, and logs. Raw output/values appear only in raw artifacts (when saved) and successful reports, never in `run.json` errors or the operational log |

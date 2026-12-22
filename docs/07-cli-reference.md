@@ -62,9 +62,13 @@ See [Flow resolution](05-flow-resolution.md) for the full lookup rules and
 | `-flow` | `""` | Select the flow: bare filename is searched in `.alurai/flows/` then global `flows/`; a path resolves relative to the current directory or absolute; never falls back to default `flow.yaml`; cannot be combined with positional `flow.yaml`; empty value invalid; repeated flag uses last value |
 
 `validate` prints `OK: "<name>", <N> step` (or `steps`) to stdout. It never
-calls OpenCode/LLM and never creates files under `.alurai/runs/`.
+calls OpenCode/LLM and never creates files under `.alurai/runs/`. It validates
+the YAML, step rules, any `output` contract, and dry-run renders every prompt
+(including `.Steps.<id>.JSON` references using deterministic sample values for
+required fields of prior steps). Invalid output/schema configuration or
+template references fail with exit code `1` and a clear error on stderr.
 
-No new CLI flags are introduced for `.File`; `validate` has no `-dir` flag. It
+No new CLI flags are introduced for `.File` or validated JSON output; `validate` has no `-dir` flag. It
 resolves and reads every file referenced by
 `{{ .File "path" }}` in every step's prompt, using the current working directory
 as the project root for relative paths (even when the flow file itself is
@@ -76,7 +80,31 @@ with code `1` and an error naming the flow, step, reference path, and reason,
 without creating any run artifacts.
 
 `run` uses `-dir` as the project root for relative `.File` references and reads
-each referenced file again when each step prompt is rendered.
+each referenced file again when each step prompt is rendered. Flow and output
+configuration are validated before the run is created: an invalid `output`
+contract or template `.JSON` reference fails `run` with exit code `1` and only
+an error on stderr, without calling the harness, writing a run report, or
+creating `.alurai/runs/`. At runtime, a step whose final output does not
+satisfy its validated JSON contract fails fast (exit code `1`); with
+`-save-output` its four step artifacts are still written (including the raw
+invalid output), while `run.json`, logs, stderr, and the failure report remain
+free of raw output/field values/undeclared field names.
+
+## Validated JSON output
+
+Steps may declare an optional `output` contract (`format: json` plus a small
+`schema` subset) to validate their final assistant output and expose only the
+validated required fields to later prompts via `.Steps.<id>.JSON.<field>`. See
+[Write flows](02-writing-flows.md#validated-json-output-output) for the contract
+fields, strict parsing rules, dry-run values, template access, failure behavior,
+and privacy notes. No new CLI flags or subcommands are added; `validate` and
+`run` enforce the same contract, and `/run-flow` inherits the behavior through
+the engine. Routing, loops, retry, `type: shell`, and full JSON Schema are not
+supported.
+
+`run` reports and artifacts can contain raw model output (including validated
+JSON values) on success or with `-save-output`; treat `.alurai/runs/` and the
+report as sensitive local data.
 
 ## `install-command` flags
 

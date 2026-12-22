@@ -12,6 +12,10 @@
 # template. Only paths written explicitly in the flow are read; there is no
 # auto-discovery. Rules that must always apply to every OpenCode session should
 # still be configured through OpenCode's instructions mechanism.
+#
+# Optional: validate a step's final JSON answer with `output` and use the
+# declared required fields in later prompts via `.Steps.<id>.JSON.<field>`.
+# Alurai does not add JSON instructions to the prompt; write them here.
 version: 1
 name: plan-implement-review
 steps:
@@ -44,4 +48,26 @@ steps:
       Implementation:
       {{ .Steps.implement.Output }}
 
-      Return a short review with findings and a final verdict.
+      Answer with ONLY one JSON object and no markdown or code fence:
+      {"verdict": "pass" | "changes_requested", "feedback": "..."}
+    output:
+      format: json
+      schema:
+        type: object
+        required: [verdict, feedback]
+        properties:
+          verdict:
+            type: string
+            enum: [pass, changes_requested]
+          feedback:
+            type: string
+  - id: report
+    type: agent
+    prompt: |
+      Summarize the review result for the original request:
+      {{ .Input }}
+
+      Verdict: {{ .Steps.review.JSON.verdict }}
+      Feedback: {{ .Steps.review.JSON.feedback }}
+
+      Return a concise summary for the user.

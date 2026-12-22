@@ -10,6 +10,8 @@ import (
 	"path/filepath"
 
 	"gopkg.in/yaml.v3"
+
+	"alurai/internal/outputjson"
 )
 
 // Flow is a single Alurai flow document.
@@ -29,10 +31,30 @@ type Step struct {
 	Prompt string `yaml:"prompt"`
 	Agent  string `yaml:"agent"`
 	Model  string `yaml:"model"`
+
+	// outputNode is the raw YAML value of the optional output field, retained
+	// so configuration validation can report step context and YAML locations.
+	outputNode *yaml.Node
+	// schema is the compiled output contract, populated only after Validate
+	// succeeds. It stays nil for steps without an output field.
+	schema *outputjson.Schema
 }
 
+// OutputSchema returns the compiled output schema for the step, or nil when
+// the step has no output contract. It is populated by Validate.
+func (s Step) OutputSchema() *outputjson.Schema { return s.schema }
+
+// JSONObject is the validated JSON fields available to templates at
+// .Steps.<id>.JSON. It contains only declared required fields. The named map
+// type lets the template index guard distinguish validated JSON objects from
+// ordinary maps.
+type JSONObject map[string]any
+
 // StepOutput is one step's output available to templates.
-type StepOutput struct{ Output string }
+type StepOutput struct {
+	Output string
+	JSON   JSONObject
+}
 
 // TemplateData is the data passed to text/template when rendering prompts.
 type TemplateData struct {
@@ -64,6 +86,23 @@ func NewTemplateData(projectRoot, input string, steps map[string]StepOutput) Tem
 	}
 }
 
+// flowYAML mirrors Flow for strict decoding while retaining the raw output node
+// per step.
+type flowYAML struct {
+	Version int        `yaml:"version"`
+	Name    string     `yaml:"name"`
+	Steps   []stepYAML `yaml:"steps"`
+}
+
+type stepYAML struct {
+	ID     string    `yaml:"id"`
+	Type   string    `yaml:"type"`
+	Prompt string    `yaml:"prompt"`
+	Agent  string    `yaml:"agent"`
+	Model  string    `yaml:"model"`
+	Output yaml.Node `yaml:"output"`
+}
+
 // Parse strictly decodes YAML (unknown fields rejected, single document only),
 // then applies the defaults version=1 and type=agent.
 func Parse(data []byte) (*Flow, error) {
@@ -74,8 +113,8 @@ func Parse(data []byte) (*Flow, error) {
 	dec := yaml.NewDecoder(bytes.NewReader(data))
 	dec.KnownFields(true)
 
-	var f Flow
-	if err := dec.Decode(&f); err != nil {
+	var raw flowYAML
+	if err := dec.Decode(&raw); err != nil {
 		if errors.Is(err, io.EOF) {
 			return nil, errors.New("flow content is empty")
 		}
@@ -90,9 +129,29 @@ func Parse(data []byte) (*Flow, error) {
 		return nil, fmt.Errorf("invalid YAML format: %w", err)
 	}
 
-	f.Raw = append([]byte(nil), data...)
-	applyDefaults(&f)
-	return &f, nil
+	f := &Flow{
+		Version: raw.Version,
+		Name:    raw.Name,
+		Steps:   make([]Step, len(raw.Steps)),
+		Raw:     append([]byte(nil), data...),
+	}
+	for i, rs := range raw.Steps {
+		var outputNode *yaml.Node
+		if rs.Output.Kind != 0 {
+			n := rs.Output
+			outputNode = &n
+		}
+		f.Steps[i] = Step{
+			ID:         rs.ID,
+			Type:       rs.Type,
+			Prompt:     rs.Prompt,
+			Agent:      rs.Agent,
+			Model:      rs.Model,
+			outputNode: outputNode,
+		}
+	}
+	applyDefaults(f)
+	return f, nil
 }
 
 // MaxFlowFileBytes bounds how much of a flow file Alurai reads into memory.

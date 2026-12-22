@@ -55,10 +55,12 @@ optional.
 ## How a run works
 
 1. You write a flow in `.alurai/flows/flow.yaml` at the root of your project.
-2. `alurai validate` checks the YAML, step rules, templates, and every file
-   referenced by `{{ .File "path" }}` in the prompt **without** calling a model
-   or creating run artifacts. Relative `.File` paths resolve against the
-   current working directory for `validate`.
+2. `alurai validate` checks the YAML, step rules, `output` contracts, templates
+   (including `.Steps.<id>.JSON` references), and every file referenced by
+   `{{ .File "path" }}` in the prompt **without** calling a model or creating
+   run artifacts. Templates with JSON references are dry-run with deterministic
+   sample values for required fields of previous steps. Relative `.File` paths
+   resolve against the current working directory for `validate`.
 3. `alurai run` validates the flow first (using `-dir` as the project root for
    relative `.File` paths) and executes the steps one by one. Each step prompt
    is rendered when that step starts, and every `.File` reference is read again
@@ -79,14 +81,23 @@ optional.
      prompts it, polls the session outcome until it finishes, and collects all
      message pages, linked to the chat session with `parentID`.
    Each step's output is passed into the next step's prompt; the first failure
-   stops the remaining steps.
+   stops the remaining steps. After the harness succeeds, a step that declares
+   `output` has its final text parsed and validated as exactly one JSON object
+   against the declared schema. An invalid output (prose, code fence, trailing
+   content, broken JSON, missing required field, type/enum mismatch, duplicate
+   key, or undeclared field) fails that step before it is considered successful;
+   later steps do not run, the run ends `failed`, and the process exits with
+   code `1`. There is no automatic retry or repair. Alurai never adds JSON
+   instructions to the prompt; those must be written in the flow.
 5. A deterministic final report is printed to stdout and progress goes to
    stderr. With `-save-output`, Alurai creates `.alurai/runs/<run-id>/` and
    stores the flow snapshot, `run.json`, the operational log, and four artifact
-   files per attempted step; without it, nothing is written under
-   `.alurai/runs/`. Prompt artifacts (`NN_<id>.prompt.txt`) can contain project
-   file content inserted via `.File`; treat `.alurai/runs/` as sensitive local
-   data and keep it out of git.
+   files per attempted step (including a failed output-validation step, whose
+   `NN_<id>.output.txt` holds the raw invalid output); without it, nothing is
+   written under `.alurai/runs/`. Prompt artifacts (`NN_<id>.prompt.txt`) can
+   contain project file content inserted via `.File` and values substituted from
+   validated `.JSON` fields; treat `.alurai/runs/` as sensitive local data and
+   keep it out of git.
 
 `run` is synchronous: there is no background job or daemon. `SIGINT`/`SIGTERM`
 (`Ctrl+C`), tool cancellation, or an optional per-step `-timeout` cancel the
@@ -130,6 +141,19 @@ error: step #1 "greet": opencode exited with code 1: Model unavailable: fake/mis
 artifacts: .alurai/runs/20261220T125335Z-8c8fd825/
 ```
 
+A failed JSON output validation report looks like this (stderr and the report
+never include the raw output, field values, or undeclared field names):
+
+```text
+status: failed
+run_id: 20261220T125400Z-0123abcd
+flow: review-json
+steps: qa=succeeded, summary=failed
+failed_step: summary
+error: step #2 "summary": invalid JSON output at field "feedback": expected type string
+artifacts: not saved
+```
+
 Without `-save-output`, failure reports use `artifacts: not saved` and stderr
 has no `detail:` line (there is no log file).
 
@@ -144,15 +168,26 @@ such as `/path/to/project/.alurai/runs/<run-id>/`. The same applies to the
 
 ## Report and exit semantics
 
-- `validate` prints `OK: "<name>", <N> step` (or `steps`) to stdout.
-- On a successful `run`, `output:` contains only the **last step's** output. All
-  step outputs are in the `NN_<id>.output.txt` files when artifacts are saved.
+- `validate` prints `OK: "<name>", <N> step` (or `steps`) to stdout. Invalid
+  `output` configuration or invalid `.Steps.<id>.JSON` references exit with
+  code `1` and print only safe errors to stderr, without calling a model or
+  writing `.alurai/runs/`.
+- On a successful `run`, `output:` contains only the **last step's** output
+  (even when that step has a validated JSON contract, it is still the raw final
+  text, not re-serialized). All step outputs are in the
+  `NN_<id>.output.txt` files when artifacts are saved.
 - A failed run still prints the deterministic report to stdout. With
   `-save-output`, it also prints `detail: <...>/alurai.log.jsonl` to stderr;
   without it, the report says `artifacts: not saved` and there is no `detail:`
-  line.
-- If a run fails before a run is created (for example flow not found/invalid or
-  bad flags), stdout is empty and the error only goes to stderr.
+  line. Failed JSON output validation follows this same fail-fast report shape
+  and exits with code `1`.
+- If a run fails before a run is created (including invalid `output` config or
+  template validation), stdout is empty and the error only goes to stderr. No
+  harness call, report, or `.alurai/runs/` directory is created.
+- On success, the report `output:` and with `-save-output` the raw step
+  artifacts can contain model output and substituted JSON values. Treat them as
+  sensitive local data; `alurai.log.jsonl` and `run.json` errors never contain
+  raw model output, field values, or snippets.
 - Exit codes are listed in [CLI reference](07-cli-reference.md#exit-codes).
 
 Artifacts and log file details are in
