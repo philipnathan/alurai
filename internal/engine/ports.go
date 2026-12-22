@@ -3,6 +3,7 @@ package engine
 import (
 	"context"
 	"io"
+	"time"
 )
 
 // AgentRequest is a request for one agent harness call.
@@ -32,10 +33,17 @@ type Harness interface {
 	Run(ctx context.Context, req AgentRequest) (AgentResult, error)
 }
 
-// RunStore is the port for storing run artifacts and state.
+// RunStore is the port for storing run state, locks, and artifacts.
 type RunStore interface {
-	CreateRun(meta RunMeta) (string, error) // returns runID
+	CreateRun(meta RunMeta, state ResumeState) (string, error)
 	OpenLog(runID string) (io.WriteCloser, error)
-	RecordStep(runID string, rec StepRecord, art StepArtifacts) error
-	FinishRun(runID string, status RunStatus, errMsg string) error
+	LoadRun(runID string) (RunSnapshot, error)
+	LoadFlowSnapshot(runID string) ([]byte, error)
+	ReadOutput(runID string, ref OutputRef) ([]byte, error)
+	AcquireRun(runID string) error
+	ReleaseRun(runID string) error
+	ListRuns() ([]RunSummary, error)
+	RecordStep(runID string, rec StepRecord, art StepArtifacts, state ResumeState) error
+	SaveState(runID string, state ResumeState, saveOutput *bool, timeout *time.Duration, status RunStatus) error
+	FinishRun(runID string, status RunStatus, errMsg string, state ResumeState) error
 }

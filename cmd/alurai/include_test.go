@@ -344,7 +344,9 @@ steps:
 	if string(data) != want {
 		t.Errorf("captured prompt = %q, want %q", string(data), want)
 	}
-	assertNoRunsDir(t, projectDir)
+	if _, err := os.Stat(filepath.Join(projectDir, ".alurai", "runs")); err != nil {
+		t.Errorf("core run state directory missing: %v", err)
+	}
 }
 
 func TestRunFileIncludeSaveOutputAndLogPrivacy(t *testing.T) {
@@ -459,10 +461,18 @@ echo 'SECRET_STDERR_789' >&2
 	if code != 0 {
 		t.Fatalf("exit code without -save-output = %d, want 0; stderr=%s", code, stderr.String())
 	}
-	if !strings.Contains(stdout.String(), "artifacts: not saved\n") {
+	runID2 := extractRunID(t, stdout.String())
+	runDir2 := filepath.Join(projectDir2, ".alurai", "runs", runID2)
+	if !strings.Contains(stdout.String(), "state: "+runDir2+"/\n") ||
+		!strings.Contains(stdout.String(), "artifacts: core-only\n") {
 		t.Errorf("report without -save-output:\n%s", stdout.String())
 	}
-	assertNoRunsDir(t, projectDir2)
+	if _, err := os.Stat(filepath.Join(runDir2, "alurai.log.jsonl")); !os.IsNotExist(err) {
+		t.Errorf("log must not exist without -save-output: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(runDir2, "01_plan.prompt.txt")); !os.IsNotExist(err) {
+		t.Errorf("prompt artifact must not exist without -save-output: %v", err)
+	}
 }
 
 const mutateScript = `#!/bin/sh

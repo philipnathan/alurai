@@ -89,6 +89,7 @@ func TestRunSuccessEndToEnd(t *testing.T) {
 		"run_id: " + runID + "\n" +
 		"flow: test-cli\n" +
 		"steps: plan=succeeded, implement=succeeded\n" +
+		"state: " + artifactsDir + "/\n" +
 		"artifacts: " + artifactsDir + "/\n" +
 		"output:\n" +
 		"FAKE_RESULT\n"
@@ -239,20 +240,28 @@ func TestRunDefaultDoesNotSaveArtifacts(t *testing.T) {
 			t.Errorf("stderr = %q", stderr.String())
 		}
 		runID := extractRunID(t, stdout.String())
+		runDir := filepath.Join(projectDir, ".alurai", "runs", runID)
 		wantReport := "status: succeeded\n" +
 			"run_id: " + runID + "\n" +
 			"flow: test-cli\n" +
 			"steps: plan=succeeded, implement=succeeded\n" +
-			"artifacts: not saved\n" +
+			"state: " + runDir + "/\n" +
+			"artifacts: core-only\n" +
 			"output:\n" +
 			"FAKE_RESULT\n"
 		if stdout.String() != wantReport {
 			t.Errorf("stdout report:\ngot:\n%s\nwant:\n%s", stdout.String(), wantReport)
 		}
-		if strings.Contains(stdout.String(), ".alurai/runs") {
-			t.Errorf("report must not mention an artifacts path when not saved:\n%s", stdout.String())
+		for _, name := range []string{"run.json", "flow.yaml", "lock", "01_plan.output.txt", "02_implement.output.txt"} {
+			if _, err := os.Stat(filepath.Join(runDir, name)); err != nil {
+				t.Errorf("core state file %s missing: %v", name, err)
+			}
 		}
-		assertNoRunsDir(t, projectDir)
+		for _, name := range []string{"01_plan.prompt.txt", "01_plan.events.ndjson", "01_plan.stderr.txt", "alurai.log.jsonl"} {
+			if _, err := os.Stat(filepath.Join(runDir, name)); !os.IsNotExist(err) {
+				t.Errorf("full artifact %s must not exist without -save-output: %v", name, err)
+			}
+		}
 	})
 
 	t.Run("failure", func(t *testing.T) {
@@ -271,21 +280,30 @@ func TestRunDefaultDoesNotSaveArtifacts(t *testing.T) {
 		if code != 1 {
 			t.Fatalf("exit code = %d, want 1\nstdout:\n%s\nstderr:\n%s", code, stdout.String(), stderr.String())
 		}
+		runID := extractRunID(t, stdout.String())
+		runDir := filepath.Join(projectDir, ".alurai", "runs", runID)
 		if !strings.Contains(stdout.String(), "status: failed\n") ||
-			!strings.Contains(stdout.String(), "artifacts: not saved\n") ||
+			!strings.Contains(stdout.String(), "artifacts: core-only\n") ||
+			!strings.Contains(stdout.String(), "state: "+runDir+"/\n") ||
 			!strings.Contains(stdout.String(), "steps: plan=failed\n") {
 			t.Errorf("unexpected failure report:\n%s", stdout.String())
-		}
-		if strings.Contains(stdout.String(), ".alurai/runs") {
-			t.Errorf("failure report must not mention an artifacts path:\n%s", stdout.String())
 		}
 		if !strings.Contains(stderr.String(), "[1/2] plan ...\n") {
 			t.Errorf("stderr missing progress: %q", stderr.String())
 		}
-		if strings.Contains(stderr.String(), "detail:") || strings.Contains(stderr.String(), ".alurai/runs") {
-			t.Errorf("stderr must not mention a log detail path when not saved: %q", stderr.String())
+		if strings.Contains(stderr.String(), "detail:") {
+			t.Errorf("stderr must not mention a log detail path when no log exists: %q", stderr.String())
 		}
-		assertNoRunsDir(t, projectDir)
+		for _, name := range []string{"run.json", "flow.yaml", "lock"} {
+			if _, err := os.Stat(filepath.Join(runDir, name)); err != nil {
+				t.Errorf("core state file %s missing: %v", name, err)
+			}
+		}
+		for _, name := range []string{"01_plan.prompt.txt", "01_plan.events.ndjson", "01_plan.stderr.txt", "alurai.log.jsonl"} {
+			if _, err := os.Stat(filepath.Join(runDir, name)); !os.IsNotExist(err) {
+				t.Errorf("full artifact %s must not exist without -save-output: %v", name, err)
+			}
+		}
 	})
 }
 
@@ -353,6 +371,7 @@ func TestRunFailureFailFastAndHint(t *testing.T) {
 		"steps: plan=failed\n" +
 		"failed_step: plan\n" +
 		"error: step #1 \"plan\": opencode exited with code 1: Fake model; stderr: secret stderr detail\n" +
+		"state: " + artifactsDir + "/\n" +
 		"artifacts: " + artifactsDir + "/\n"
 	if stdout.String() != wantReport {
 		t.Errorf("stdout report:\ngot:\n%s\nwant:\n%s", stdout.String(), wantReport)

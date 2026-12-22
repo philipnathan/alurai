@@ -300,11 +300,13 @@ func TestRunValidatedJSONOutputEndToEnd(t *testing.T) {
 		t.Fatalf("exit code = %d, want 0\nstdout:\n%s\nstderr:\n%s", code, stdout.String(), stderr.String())
 	}
 	runID := extractRunID(t, stdout.String())
+	runDir := filepath.Join(projectDir, ".alurai", "runs", runID)
 	wantReport := "status: succeeded\n" +
 		"run_id: " + runID + "\n" +
 		"flow: json-cli\n" +
 		"steps: qa=succeeded, next=succeeded\n" +
-		"artifacts: not saved\n" +
+		"state: " + runDir + "/\n" +
+		"artifacts: core-only\n" +
 		"output:\n" +
 		"FINAL_OUTPUT\n"
 	if stdout.String() != wantReport {
@@ -313,7 +315,16 @@ func TestRunValidatedJSONOutputEndToEnd(t *testing.T) {
 	if stderr.String() != "[1/2] qa ...\n[2/2] next ...\n" {
 		t.Errorf("stderr = %q", stderr.String())
 	}
-	assertNoRunsDir(t, projectDir)
+	for _, name := range []string{"run.json", "flow.yaml", "lock", "01_qa.output.txt", "02_next.output.txt"} {
+		if _, err := os.Stat(filepath.Join(runDir, name)); err != nil {
+			t.Errorf("core state file %s missing: %v", name, err)
+		}
+	}
+	for _, name := range []string{"alurai.log.jsonl", "01_qa.prompt.txt", "01_qa.events.ndjson", "01_qa.stderr.txt"} {
+		if _, err := os.Stat(filepath.Join(runDir, name)); !os.IsNotExist(err) {
+			t.Errorf("full artifact %s must not exist without -save-output: %v", name, err)
+		}
+	}
 
 	promptsData, err := os.ReadFile(marker)
 	if err != nil {
@@ -379,8 +390,11 @@ func TestRunValidatedJSONOutputEndToEnd(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if strings.Contains(string(runJSON), "looks good") || strings.Contains(string(runJSON), "not-exposed") {
-		t.Errorf("run.json leaks model values: %s", runJSON)
+	if strings.Contains(string(runJSON), "not-exposed") {
+		t.Errorf("run.json must not contain undeclared optional JSON field: %s", runJSON)
+	}
+	if !strings.Contains(string(runJSON), `"feedback": "looks good"`) && !strings.Contains(string(runJSON), `"feedback":"looks good"`) {
+		t.Errorf("run.json resume state should persist validated JSON values: %s", runJSON)
 	}
 	logData, err := os.ReadFile(filepath.Join(artifactsDir, "alurai.log.jsonl"))
 	if err != nil {
@@ -417,14 +431,19 @@ func TestRunInvalidJSONOutputFailFastAndPrivate(t *testing.T) {
 		if code != 1 {
 			t.Fatalf("exit code = %d, want 1", code)
 		}
-		assertNoRunsDir(t, projectDir)
+		runID := extractRunID(t, stdout.String())
+		runDir := filepath.Join(projectDir, ".alurai", "runs", runID)
+		if _, err := os.Stat(filepath.Join(runDir, "run.json")); err != nil {
+			t.Errorf("core run.json missing: %v", err)
+		}
 		report := stdout.String()
 		for _, want := range []string{
 			"status: failed\n",
 			"flow: json-cli-invalid\n",
 			"steps: plan=succeeded, qa=failed\n",
 			"failed_step: qa\n",
-			"artifacts: not saved\n",
+			"state: " + runDir + "/\n",
+			"artifacts: core-only\n",
 			`error: step #2 "qa": invalid JSON output at root: JSON object contains a field not declared by the output schema`,
 		} {
 			if !strings.Contains(report, want) {
@@ -600,7 +619,9 @@ esac
 				t.Errorf("report %q does not contain %q", report, want)
 			}
 		}
-		assertNoRunsDir(t, projectDir)
+		if _, err := os.Stat(filepath.Join(projectDir, ".alurai", "runs")); err != nil {
+			t.Errorf("core run state directory missing: %v", err)
+		}
 		prompts, err := os.ReadFile(marker)
 		if err != nil {
 			t.Fatalf("read marker: %v", err)
@@ -630,15 +651,18 @@ esac
 		artifactsDir := filepath.Join(projectDir, ".alurai", "runs", runID)
 		for _, sentinel := range []string{stringSentinel, numberSentinel} {
 			for label, text := range map[string]string{
-				"report":   report,
-				"stderr":   stderr.String(),
-				"run.json": string(mustReadFile(t, filepath.Join(artifactsDir, "run.json"))),
-				"log":      string(mustReadFile(t, filepath.Join(artifactsDir, "alurai.log.jsonl"))),
+				"report": report,
+				"stderr": stderr.String(),
+				"log":    string(mustReadFile(t, filepath.Join(artifactsDir, "alurai.log.jsonl"))),
 			} {
 				if strings.Contains(text, sentinel) {
 					t.Errorf("%s leaks %q: %s", label, sentinel, text)
 				}
 			}
+		}
+		runStateData := string(mustReadFile(t, filepath.Join(artifactsDir, "run.json")))
+		if !strings.Contains(runStateData, stringSentinel) || !strings.Contains(runStateData, numberSentinel) {
+			t.Errorf("run.json resume state should preserve validated JSON values exactly")
 		}
 		qaOut := string(mustReadFile(t, filepath.Join(artifactsDir, "01_qa.output.txt")))
 		if !strings.Contains(qaOut, stringSentinel) || !strings.Contains(qaOut, numberSentinel) {

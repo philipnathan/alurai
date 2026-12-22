@@ -430,7 +430,9 @@ creating run artifacts.
 
 ### Failure, privacy, and logs
 
-- Without `-save-output`, no artifacts or `.alurai/runs/` folder are created.
+- Core run state (`run.json`, `flow.yaml` snapshot, successful step outputs,
+  lock) is always saved under `.alurai/runs/<run-id>/` for resume. Without
+  `-save-output`, no prompt, events, stderr, or log files are created.
 - A JSON output that fails parsing or validation fails the step attempt. By
   default (no `on_failure`) this is fail-fast: following steps are not executed,
   the run ends `failed` with that `failed_step`, and `alurai run` exits with code
@@ -441,7 +443,9 @@ creating run artifacts.
 - With `-save-output`, the four step artifact files are still written for each
   failed attempt; `NN_<id>.output.txt` (or `NN_<id>.attempt-N.output.txt`)
   contains the raw invalid output for local diagnosis. Without `-save-output`,
-  no artifacts or `.alurai/runs/` folder are created.
+  no prompt/events/stderr/log files and no output file for the failed attempt
+  are created, though the run directory, `run.json`, and safe error metadata
+  are always saved.
 - Validation errors name the step context, the root or declared schema field
   path, and the reason (for example `step #2 "qa": invalid JSON output: missing
   required field "verdict"`). They never include the raw output, JSON
@@ -455,13 +459,15 @@ creating run artifacts.
   newlines, ANSI escapes, or other characters that affect the next model turn.
   Treat model output as untrusted data, verify any security decisions
   independently, and remember that `verdict` is only the model's claim.
-- Values substituted into later prompts, `-save-output` artifacts
-  (`NN_<id>.prompt.txt`, `NN_<id>.output.txt`, events, stderr), and the
-  successful report's `output:` section (which still shows the last step's
-  output) can contain sensitive model data. In terminal mode the prompt is
+- Values substituted into later prompts, core state/output files (always
+  saved), `-save-output` artifacts (`NN_<id>.prompt.txt`, events, stderr), and
+  the successful report's `output:` section (which still shows the last step's
+  output) can contain sensitive model data. `run.json` resume state also stores
+  validated JSON values of successful steps. In terminal mode the prompt is
   passed to `opencode` on its argv and may be visible in the process list.
-  Treat `.alurai/runs/` as sensitive local data and keep `-save-output` off
-  unless you need artifacts.
+  Treat `.alurai/runs/` as sensitive local data, exclude it from git, and keep
+  `-save-output` off when you do not have a further reason to keep prompt/event
+  artifacts.
 
 ## Bounded routing and loops (`route`)
 
@@ -614,25 +620,30 @@ An unguarded `{{ .Loop.Outcome.feedback }}` fails safely during `validate`.
 Every execution of a step is a separate attempt (1-based per step id) and is
 recorded separately in order:
 
-- With `-save-output`, attempt 1 keeps `NN_<id>.prompt.txt`,
-  `NN_<id>.output.txt`, `NN_<id>.events.ndjson`, and `NN_<id>.stderr.txt`.
-  Attempt N ≥ 2 uses `NN_<id>.attempt-N.prompt.txt` and the same suffix for
-  output, events, and stderr, so attempts never overwrite each other. Without
-  `-save-output`, no artifacts or `.alurai/runs/` folder are created.
+- Every attempt gets a separate `run.json` entry, so an interrupted or failed
+  run can be resumed. Successful step outputs are always saved as
+  `NN_<id>.output.txt` (attempt 1) or `NN_<id>.attempt-N.output.txt` (attempt
+  N ≥ 2); failed attempts have no output file unless `-save-output` is enabled.
+- With `-save-output`, attempt 1 also keeps `NN_<id>.prompt.txt`,
+  `NN_<id>.events.ndjson`, and `NN_<id>.stderr.txt`. Attempt N ≥ 2 uses
+  `NN_<id>.attempt-N.prompt.txt` and the same suffix for output, events, and
+  stderr, so attempts never overwrite each other. Without `-save-output`, no
+  prompt/events/stderr/log files are created, though core state remains saved.
 - `run.json` `steps[]` has one entry per attempt in execution order (the same
   step id may appear multiple times). Existing fields are preserved and
   `attempt` (1-based per step id), `loop_from`, and `loop_round` are added
   additively; `attempts` remains `1` per entry and `version` remains `1`. The
-  `flow.yaml` snapshot remains the raw flow bytes.
+  `flow.yaml` snapshot is the raw flow bytes and is always saved.
 - The report's `steps:` line lists every attempt in execution order; a flow
   without routes keeps the same report format.
-- Logs contain only operational metadata (`step_id`, `step_index`, `attempt`,
-  `loop_from`, `loop_round`, `route_index`, `target`, `round`, `max_rounds`).
-  They never contain prompt text, `.File` content, raw model output, NDJSON,
-  OpenCode stderr, JSON field values, or `.Loop.Outcome` values. The
-  `max_rounds` error includes only the step context, target id, and limit.
-  Prompt/output artifacts and the success report's `output:` section may still
-  contain sensitive model data.
+- Logs are written with `-save-output` and contain only operational metadata
+  (`step_id`, `step_index`, `attempt`, `loop_from`, `loop_round`, `route_index`,
+  `target`, `round`, `max_rounds`). They never contain prompt text, `.File`
+  content, raw model output, NDJSON, OpenCode stderr, JSON field values, or
+  `.Loop.Outcome` values. The `max_rounds` error includes only the step context,
+  target id, and limit. Core state/output files, prompt/output artifacts (with
+  `-save-output`), and the success report's `output:` section may still contain
+  sensitive model data.
 
 ### Safety limits
 
@@ -790,10 +801,12 @@ rejected by `validate` and `run` with the field path and YAML line/column.
 
 ### Retry execution semantics
 
-- Each attempt is recorded separately (artifacts `NN_<id>.*` for attempt 1,
-  `NN_<id>.attempt-N.*` for later attempts; separate `run.json` entries).
-  `max_attempts` applies per step execution: re-entering a step via `route` or a
-  failure `goto` starts a fresh retry budget.
+- Each attempt is recorded separately in `run.json` and the report, with
+  output files `NN_<id>.output.txt` for attempt 1 and
+  `NN_<id>.attempt-N.output.txt` for later attempts (all four
+  prompt/output/events/stderr artifacts per attempt require `-save-output`).
+  `max_attempts` applies per step execution: re-entering a step via `route`, a
+  failure `goto`, or resume starts a fresh retry budget.
 - Each attempt gets its own per-step timeout (when `-timeout` is set) and fresh
   rendered prompt. A retry re-runs the whole step execution; Alurai never
   resumes partial model output. Side-effecting steps should be written
@@ -855,11 +868,11 @@ rejected by `validate` and `run` with the field path and YAML line/column.
   persist for the run. `.Failure` is independent from `.Loop`; a failure jump
   does not change `.Loop`, and a successful `route` jump does not change
   `.Failure`.
-- With `-save-output`, `run.json` attempt entries include additive
-  `retry_attempt` (1-based attempt within the current execution), `failure_from`
-  (`.Failure.Step` at attempt start), and `failure_round` (`.Failure.Round` at
-  attempt start), in addition to existing `attempt`, `loop_from`, and
-  `loop_round`. Logs include the same safe metadata.
+- `run.json` attempt entries always include additive `retry_attempt` (1-based
+  attempt within the current execution), `failure_from` (`.Failure.Step` at
+  attempt start), and `failure_round` (`.Failure.Round` at attempt start), in
+  addition to existing `attempt`, `loop_from`, and `loop_round`. Logs (written
+  with `-save-output`) include the same safe metadata.
 - Not supported: `continue`/skip-on-failure, retry conditions/error-type
   expressions, jitter, per-step timeout overrides, parallel steps, or running
   routes after failure.
@@ -931,6 +944,49 @@ Details:
   through OpenCode and, with `-save-output`, stored in the rendered
   `NN_<id>.prompt.txt` artifact. Do not reference secrets or untrusted files,
   and treat `.alurai/runs/` as sensitive local data.
+
+## Resuming a run (snapshots and re-reads)
+
+Every run stores its core state (`flow.yaml` snapshot, `run.json`, successful
+step outputs, lock) under `.alurai/runs/<run-id>/`, so `alurai resume` (or
+`/run-flow --resume` in chat) can continue it after interruption, timeout,
+failure, or process death. Resume does not change the flow language or
+`route`/`on_failure` semantics:
+
+- `alurai resume` (CLI) / `/run-flow --resume` (chat) selects candidates
+  deterministically: 0 resumable runs is an error, 1 is resumed automatically,
+  and more than 1 prints safe candidate metadata and requires an explicit run
+  ID. A `succeeded` run cannot be resumed; an active lock rejects resume, while
+  a stale lock from a dead owner is cleared on Unix.
+- Resume validates and runs the saved `flow.yaml` snapshot offline against the
+  project root; edits to project flow files after the run started are ignored.
+  `prompt_file`/skill files and `{{ .File "path" }}` files are read again when
+  each new attempt renders, so changes to those files apply on resume (same
+  1 MiB/regular-file limits; prompt/file/template errors are not retried).
+- Already succeeded steps are not rerun. A failed or interrupted step runs again
+  as a new attempt with the next attempt number and the same `run_id`; older
+  attempts and output files remain recorded. Restored `.Steps.<id>.Output`,
+  `.Steps.<id>.JSON`, `.Loop`, `.Failure`, and pending transitions keep the next
+  prompt identical to an uninterrupted run when referenced files are unchanged.
+- `route` counters per route entry and failure-jump counters per step are not
+  reset by resume, so `max_rounds` bounds still apply and an exhausted limit
+  fails safely again. The retry budget (`on_failure.retry.max_attempts`) is
+  fresh for a step execution that starts after resume, while old attempts remain
+  in `run.json` and the report. `on_failure` `abort`/`goto` continues to behave
+  normally after resume.
+- Core state and successful step output files are always saved and can contain
+  your input and model output (including validated JSON values); `-save-output`
+  additionally saves prompts, events, stderr, and logs for attempts. Treat
+  `.alurai/runs/` as sensitive local data, exclude it from git, and do not share
+  it. A resumed run keeps its stored `-save-output` setting; the flag on resume
+  only OR-enables it. Two runs in the same project that edit the same files at
+  the same time are not coordinated (the lock is per run). Chat resume paths
+  are `/run-flow --resume` and `/run-flow --resume=<run-id>`; plain chat text is
+  not treated as a resume command.
+
+See [Run flows from the terminal](03-running-terminal.md#resuming-an-unfinished-run)
+and [Artifacts and logs](06-artifacts-and-logs.md) for the full candidate,
+layout, and privacy details.
 
 ## Validation rules
 

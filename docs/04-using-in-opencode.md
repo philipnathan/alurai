@@ -9,10 +9,10 @@ Install or upgrade the plugin first if you have not already:
 [Install Alurai](01-install.md#2-optional-install-the-run-flow-plugin-in-opencode).
 
 The plugin exposes a small set of leading command flags (`--flow`,
-`--save-output`, `--`) and maps them to `alurai`'s CLI. For the complete CLI
-flag list, defaults, exit codes, and flag syntax, see
-[CLI reference](07-cli-reference.md). Flags that are only available on the CLI
-(for example `-timeout`, `-log-level`, `-dir`, `-harness`, `-bin`,
+`--resume`/`--resume=<run-id>`, `--save-output`, `--`) and maps them to
+`alurai`'s CLI. For the complete CLI flag list, defaults, exit codes, and flag
+syntax, see [CLI reference](07-cli-reference.md). Flags that are only available
+on the CLI (for example `-timeout`, `-log-level`, `-dir`, `-harness`, `-bin`,
 `-parent-session`) cannot be passed through `/run-flow`.
 
 ## File installed
@@ -21,20 +21,26 @@ Global installation writes (a project-local install uses
 `<project>/.opencode/` instead):
 
 - `plugins/alurai.ts` — OpenCode server plugin. On load it registers:
-  - the `/run-flow` command (with leading `--flow <path>` / `--flow=<path>` and
-    `--save-output` flags; `--` ends flag parsing), and
+  - the `/run-flow` command (with leading `--flow <path>` / `--flow=<path>`,
+    `--resume` / `--resume=<run-id>`, and `--save-output` flags; `--` ends flag
+    parsing), and
   - the `alurai_run` tool used by the current chat agent to invoke `alurai`.
 
-Each `/run-flow` command stores a pending request (`input`, optional `flow`,
-`save_output`, 10-minute expiry) keyed by the chat session. The `alurai_run`
-tool consumes that request once and ignores the arguments supplied by the model
-(including any `flow` field the model might invent).
+Each `/run-flow` command stores a pending request keyed by the chat session
+(10-minute expiry): either a `run` request (`input`, optional `flow`,
+`save_output`) or a `resume` request (optional explicit `run-id`,
+`save_output`). The `alurai_run` tool consumes that request once and ignores
+the arguments supplied by the model (including any `flow` field the model might
+invent).
 
-The plugin spawns `alurai run -parent-session <chat-session-id> -dir .` (plus
-`-flow <path>` only when `--flow` was given, and `-save-output` only when
-requested) in the project directory, passes the input as one `-input` argument
-and the flow path as a separate `-flow` argument (direct argv, no shell), and
-sends `SIGINT` to `alurai` when the tool is canceled.
+For a `run` request the plugin spawns `alurai run -parent-session
+<chat-session-id> -dir .` (plus `-flow <path>` only when `--flow` was given,
+and `-save-output` only when requested) in the project directory, passing the
+input as one `-input` argument and the flow path as a separate `-flow` argument.
+For a `resume` request it spawns `alurai resume -parent-session
+<chat-session-id> -dir .` (plus `-save-output` when requested and the explicit
+run ID when given; never `-input` or `-flow`). Both use direct argv with no
+shell, and the plugin sends `SIGINT` to `alurai` when the tool is canceled.
 
 OpenCode discovers project plugins under `.opencode/plugins/` and global
 plugins under `~/.config/opencode/plugins/` (or `$XDG_CONFIG_HOME/opencode/plugins/`).
@@ -55,8 +61,10 @@ or without flow input:
 /run-flow
 ```
 
-To save this run's artifacts under `.alurai/runs/`, add one or more leading
-flags immediately after `/run-flow` (default is not to save):
+To save full run artifacts and logs under `.alurai/runs/`, add one or more
+leading flags immediately after `/run-flow` (core run state and successful step
+outputs are always saved for resume; `--save-output` adds prompts, events,
+stderr, and the log):
 
 ```text
 /run-flow --save-output shopping cart feature
@@ -75,6 +83,52 @@ relative to the project directory, or absolute):
 /run-flow --flow .alurai/flows/development.yaml --save-output tambah fitur
 ```
 
+### Resuming in chat
+
+Continue an unfinished run (stopped, failed, timed out, interrupted, or killed)
+in the same project from this chat session:
+
+```text
+# Automatic only when exactly one resumable run exists for this chat session.
+/run-flow --resume
+
+# Choose one explicitly (required when more than one candidate exists).
+/run-flow --resume=20261222T105200Z-e0cdcf2e
+
+# Also keep full artifacts for attempts run after resume.
+/run-flow --save-output --resume=20261222T105200Z-e0cdcf2e
+```
+
+- `/run-flow --resume` must not be combined with input text or `--flow`; the
+  plugin rejects that with a clear error before any model turn or spawn.
+  `--resume` is bare; pass a run ID only as `--resume=<run-id>` (or
+  `-resume=<run-id>`). `--resume=` with an empty or syntactically invalid run
+  ID is rejected.
+- Before submitting anything, the plugin runs `alurai resume -check` as a
+  pre-check. With `--resume` (no run ID) it filters candidates to the project
+  directory and `parent_session_id` equal to this chat session: 0 candidates is
+  an error, 1 candidate is resumed, and more than 1 prints a safe candidate
+  list (`run_id`, flow name, status, last step, progress, updated time) and
+  asks you to use `/run-flow --resume=<run-id>`; it never chooses automatically.
+  With `--resume=<run-id>` the selected run must belong to this project and
+  chat session and be resumable (not succeeded, not locked by an active
+  process); otherwise it fails with a clear error.
+- The pre-check is read-only and runs before the pending invocation, synthetic
+  instruction, or harness. After it succeeds, the agent calls `alurai_run`
+  once; the plugin ignores model arguments and resumes the bound run with
+  `-parent-session <chat-session> -dir .` (plus `-save-output` and the explicit
+  run ID when present). Cancellation uses the same interrupt path without a
+  retry.
+- The resumed run uses its saved `flow.yaml` snapshot (validated offline
+  against the project directory), not the latest flow file; `prompt_file` and
+  `.File` references are re-read for new attempts. Succeeded steps are not
+  rerun; failed/interrupted steps run again as the next attempt under the same
+  run ID. See
+  [Resuming an unfinished run](03-running-terminal.md#resuming-an-unfinished-run).
+- A plain chat message such as `lanjutkan` or `resume` is **not** detected as a
+  resume command; the supported chat paths are `/run-flow --resume` and
+  `/run-flow --resume=<run-id>`.
+
 ### Flag parsing
 
 Only the leading flags below are supported in chat. They are parsed by the
@@ -84,12 +138,18 @@ the CLI flags documented in [CLI reference](07-cli-reference.md):
 | Chat flag | Value syntax | Notes |
 |---|---|---|
 | `--flow <path>` or `--flow=<path>` | Space-separated or `=` | Single-dash aliases `-flow` / `-flow=` are accepted. Last value wins. |
+| `--resume` | Bare flag (no value) | Single-dash alias `-resume` is accepted. Automatic only when exactly one candidate matches this chat session/project. |
+| `--resume=<run-id>` | `=` form only | Single-dash alias `-resume=<run-id>` is accepted. Run ID must match `[A-Za-z0-9][A-Za-z0-9._-]{0,127}`. `--resume=` (empty) is rejected. Cannot be combined with `--flow` or input. |
 | `--save-output` | Bare flag (no value) | Single-dash alias `-save-output` is accepted. `--save-output=true` is not recognized in chat. |
 | `--` | End of flags | Everything after it is literal input. |
 
-- Flags are only parsed directly after `/run-flow`; `--save-output`/`-save-output`
-  and `--flow`/`-flow` may be repeated and combined in any order (last value
-  wins).
+- Flags are only parsed directly after `/run-flow`; `--save-output`/`-save-output`,
+  `--flow`/`-flow`, and `--resume`/`-resume` may be repeated and combined in
+  any order (last value wins for `--flow` and `--resume=<run-id>`).
+- `--resume` and `--resume=<run-id>` cannot be combined with a non-empty input
+  or `--flow`; the plugin rejects those combinations with a clear error before
+  submitting a chat prompt, creating a pending invocation, or spawning
+  `alurai`. `--resume` may be combined with `--save-output`.
 - `--flow` without a value, or with an empty value (`--flow=`), is rejected with
   an error before the plugin submits a chat prompt or spawns `alurai`. If
   `--flow` is followed by another token, that token is treated as the path (even
@@ -123,22 +183,29 @@ the CLI flags documented in [CLI reference](07-cli-reference.md):
    command. Running it keeps the **current agent** (Build, Plan, etc.); there is
    no extra runner agent and no agent switch.
 2. The plugin command handler parses leading flags in a loop (`--flow <path>`,
-   `--flow=<path>`, `--save-output`; `--` ends flag parsing) directly after
-   `/run-flow` and submits the command as a **regular user chat prompt**
-   (`ctx.session.prompt`). The chat column therefore shows the exact command
-   the user typed (`/run-flow ...`) as a normal user message, just like any
-   other chat turn. The hidden instruction that tells the current agent to call
-   the plugin tool `alurai_run` once is stored in message metadata and
-   injected into the outgoing model context by the plugin's scoped context
-   hook; it is never rendered in the chat bubble. The parsed `input`, optional
-   `flow`, and `save_output` are stored as a pending invocation for that
-   session (10-minute expiry), not left to the model to forward.
+   `--flow=<path>`, `--resume`, `--resume=<run-id>`, `--save-output`; `--` ends
+   flag parsing) directly after `/run-flow`. For `--resume` it first runs the
+   read-only `alurai resume -check` pre-check and rejects missing, ambiguous,
+   succeeded, locked, or wrong-session runs with a clear error before any chat
+   prompt, pending invocation, or spawn. Otherwise it submits the command as a
+   **regular user chat prompt** (`ctx.session.prompt`). The chat column
+   therefore shows the exact command the user typed (`/run-flow ...`) as a
+   normal user message, just like any other chat turn. The hidden instruction
+   that tells the current agent to call the plugin tool `alurai_run` once is
+   stored in message metadata and injected into the outgoing model context by
+   the plugin's scoped context hook; it is never rendered in the chat bubble.
+   The parsed run request (`input`, optional `flow`, `save_output`) or resume
+   request (optional explicit `run-id`, `save_output`) is stored as a pending
+   invocation for that session (10-minute expiry), not left to the model to
+   forward.
 3. The current agent calls `alurai_run`; the tool consumes the pending
-   invocation once, ignoring model-supplied arguments, then spawns `alurai run
-   -parent-session <chat-session> -dir .` (plus `-flow <path>` when selected and
-   `-save-output` when requested) and passes non-empty input as a separate
-   `-input` argument (direct argv, no shell quoting or expansion; empty input
-   omits `-input`).
+   invocation once, ignoring model-supplied arguments. For a `run` request it
+   spawns `alurai run -parent-session <chat-session> -dir .` (plus `-flow <path>`
+   when selected and `-save-output` when requested) and passes non-empty input
+   as a separate `-input` argument. For a `resume` request it spawns `alurai
+   resume -parent-session <chat-session> -dir .` plus `-save-output` when
+   requested and the explicit run ID when present (no `-input`/`-flow`). Both
+   use direct argv with no shell quoting or expansion.
 4. Alurai's deterministic engine validates the flow and runs each step
    sequentially. It calls the same `alurai run` engine, so flows with bounded `route` loops/`.Loop`, per-step
    `prompt_file`/skill templates, and `on_failure` retry/failure `goto`/
@@ -178,13 +245,15 @@ the CLI flags documented in [CLI reference](07-cli-reference.md):
    - success: the **last step's output** is the main Markdown content
      (rendered normally: headings, lists, code blocks, Unicode), followed by a
      `---` separator and compact metadata (`Status`, `Flow`, `Run ID`, `Steps`,
-     `Artifacts`). Raw stdout headers, `output:`, stderr, and `exit_code: 0`
-     are not shown in chat;
+     `State`, `Artifacts`). Raw stdout headers, `output:`, stderr, and
+     `exit_code: 0` are not shown in chat;
    - failure: a safe summary with `Status: failed`, flow/run/step metadata,
      `Failed step` when present, a fixed safe error category (for example
      `step output failed validation`, `step timed out`, `step execution
-     failed`) instead of the raw error/stderr, and `Artifacts: not saved` or
-     the saved path plus `Detail: .alurai/runs/<run-id>/alurai.log.jsonl`;
+     failed`) instead of the raw error/stderr, `State` with the run directory,
+     and `Artifacts:` showing `core-only` (or the saved path when full
+     artifacts are enabled) plus `Detail: .alurai/runs/<run-id>/alurai.log.jsonl`
+     only when that log file exists;
    - cancellation: one safe `Alurai run canceled.` status (stored as the tool
      result when OpenCode interrupts the tool/turn) without retry,
      `on_failure` jump, or raw output; the parent turn may end as
@@ -197,14 +266,18 @@ the CLI flags documented in [CLI reference](07-cli-reference.md):
    bounded 10-minute window after the run ends so a notification delivered on
    the model turn after `alurai_run` returns is still filtered; after that TTL
    the state is pruned.
-6. With `--save-output`, artifacts, `run.json`, `flow.yaml` snapshot,
-   `alurai.log.jsonl`, and rendered skill/prompt content are written to
-   `<project>/.alurai/runs/<run-id>/`. For child-session steps,
-   `NN_<id>.events.ndjson` holds the collected OpenCode session messages as JSON
-   lines, and `session_id` in `run.json` is the native child session ID. Without
-   the flag, the chat metadata says `Artifacts: not saved` and no run directory
-   is created. Terminal stdout and saved artifacts keep their existing
-   deterministic formats.
+6. Core run state is always saved under `<project>/.alurai/runs/<run-id>/`
+   (`run.json`, `flow.yaml` snapshot, successful step output files, lock), so
+   `--resume` can continue an unfinished run even if the original run did not
+   use `--save-output`. With `--save-output`, prompts, events, stderr,
+   `alurai.log.jsonl`, and rendered skill/prompt content are saved too. For
+   child-session steps, `NN_<id>.events.ndjson` holds the collected OpenCode
+   session messages as JSON lines, and `session_id` in `run.json` is the native
+   child session ID. Without `--save-output`, the chat metadata says
+   `Artifacts: core-only` (plus the `State:` path), and no prompt/events/stderr
+   or log files exist. Core state and output files can contain your input and
+   model output; treat `.alurai/runs/` as sensitive local data and exclude it
+   from git.
 
 ## Notes and limitations
 
@@ -214,8 +287,8 @@ the CLI flags documented in [CLI reference](07-cli-reference.md):
   tool interrupts the running child session.
 - `/run-flow` depends on the current agent calling `alurai_run` once in response
   to the hidden instruction injected into the normal `/run-flow ...` user
-  prompt; the parsed `input`, `flow`, and `save_output` are bound by the plugin
-  and cannot be changed by the model's tool arguments.
+  prompt; the parsed `input`, `flow`, `save_output`, or resume run ID are bound
+  by the plugin and cannot be changed by the model's tool arguments.
   The pending binding expires after 10 minutes if the tool is never called. For
   guaranteed unattended execution (scripts/CI), use terminal `alurai run`.
 - The plugin binds the **flow path** you selected, not a snapshot of its
@@ -224,21 +297,29 @@ the CLI flags documented in [CLI reference](07-cli-reference.md):
   flow files and referenced `prompt_file`/skill/`.File` files like
   code/configuration: they execute/are read with your OpenCode permissions, and
   `prompt_file`/`.File` files are read again per attempt. Paths outside the
-  project and symlinks are followed; with `--save-output` the complete selected
-  flow file is copied into the run snapshot, and the absolute path appears in
+  project and symlinks are followed; the complete selected flow file is always
+  copied into the run snapshot `flow.yaml`, and the absolute path appears in
   `run.json` and the logs (the chat report itself still prints only
-  `flow: <name>`). There is no flow path sandbox.
+  `flow: <name>`). There is no flow path sandbox. For a resumed run, Alurai uses
+  the saved `flow.yaml` snapshot and ignores later changes to the project flow
+  file; `prompt_file`/`.File` files are still read again for new attempts.
 - Saved runs are never cleaned up automatically; delete old
   `.alurai/runs/<run-id>/` folders yourself when you no longer need them.
+  `alurai runs list` and `alurai runs clean` do not exist yet.
+- Resume is driven only by `/run-flow --resume` or `/run-flow --resume=<run-id>`;
+  a plain chat message such as `lanjutkan` is not intercepted and will be
+  handled as an ordinary model turn.
 - After `/run-flow`, your session keeps its current agent and sticks to normal
   follow-up behavior; no switch back is needed.
 - The command uses Alurai's defaults: `-dir .` (the session's project
-  directory), no per-step timeout (`-timeout 0`), log level `info`, artifacts
-  **not saved** (use leading `--save-output` to save them), and the selected
-  leading `--flow` file or, if omitted, the project's `.alurai/flows/flow.yaml`
-  or global flow fallback. For other flags (for example `-timeout 20m`,
-  `-log-level debug`), use the terminal or `alurai run -parent-session <id>`
-  directly; see [CLI reference](07-cli-reference.md).
+  directory), no per-step timeout (`-timeout 0`), log level `info`, core state
+  always saved and full artifacts **only with `--save-output`**, and the
+  selected leading `--flow` file or, if omitted, the project's
+  `.alurai/flows/flow.yaml` or global flow fallback. For other flags (for
+  example `-timeout 20m`, `-log-level debug`), use the terminal or `alurai run
+  -parent-session <id>` directly; see [CLI reference](07-cli-reference.md).
+  Two runs in the same project that modify the same files at the same time are
+  not coordinated (the lock is per run, not per project).
 - Alurai stays generic: the installed plugin reads the selected flow file (or
   the current project's `.alurai/flows/flow.yaml`); nothing is tied to a
   specific example project.
@@ -264,7 +345,9 @@ the CLI flags documented in [CLI reference](07-cli-reference.md):
   terminal/artifacts for full inspection. Failure messages intentionally show a
   fixed safe category rather than raw provider/harness error text; rerun with
   `--save-output` to get the `Detail:` log path, or use terminal `alurai run`
-  for full diagnostics. Preflight `alurai validate` errors are likewise reduced
+  for full diagnostics. Preflight `alurai resume -check` errors are also
+  reduced to safe categories or the safe candidate list; details are not echoed
+  to chat. Preflight `alurai validate` errors are likewise reduced
   to fixed safe categories; a missing flow path is still reported by name
   (for example `flow file "<path>" not found`) so the user can fix it, while
   validator details are not echoed to chat. Output is untrusted flow/model

@@ -3,6 +3,7 @@
 ```text
 alurai validate [-flow string] [flow.yaml]
 alurai run [-input string] [-dir string] [-timeout duration] [-harness string] [-bin string] [-log-level string] [-parent-session string] [-save-output] [-flow string] [flow.yaml]
+alurai resume [-dir string] [-timeout duration] [-log-level string] [-save-output] [-parent-session string] [-check] [run-id]
 alurai install-command [-dir string] [-global] [-force]
 ```
 
@@ -23,19 +24,21 @@ Rules:
 - **Value flags** (`-input`, `-dir`, `-timeout`, `-harness`, `-bin`,
   `-log-level`, `-parent-session`, `-flow`) accept both a space and `=`:
   `--flow bugfix.yaml` or `--flow=bugfix.yaml`; `-input "x"` or `-input=x`.
-- **Boolean flags** (`-save-output`, `-global`, `-force`) take no separate
-  value: write `--save-output` or `-save-output`. On the CLI you may also write
-  `--save-output=true` or `--save-output=false`, but never
+- **Boolean flags** (`-save-output`, `-check`, `-global`, `-force`) take no
+  separate value: write `--save-output` or `-save-output`. On the CLI you may
+  also write `--save-output=true` or `--save-output=false`, but never
   `--save-output true` (the word `true` would become a positional argument).
 - Because Go's `flag` package parses flags first, flags must come **before** the
-  optional flow file argument. Correct:
-  `alurai run -input "..." flow.yaml`; incorrect:
-  `alurai run flow.yaml -input "..."`. `-flow` cannot be combined with the
-  positional `flow.yaml` argument; use one or the other.
+  optional flow file or `run-id` argument. Correct:
+  `alurai run -input "..." flow.yaml` and `alurai resume <run-id>`; incorrect:
+  `alurai run flow.yaml -input "..."` or `alurai resume <run-id> -save-output`.
+  `-flow` cannot be combined with the positional `flow.yaml` argument; use one
+  or the other.
 - For `/run-flow` in OpenCode chat, only leading `--flow <path>`,
-  `--flow=<path>`, and bare `--save-output` are recognized (single-dash
-  `-flow`, `-flow=`, `-save-output` aliases are also accepted); `--` ends flag
-  parsing. See [Use Alurai in OpenCode chat](04-using-in-opencode.md#flag-parsing).
+  `--flow=<path>`, `--resume`, `--resume=<run-id>`, and bare `--save-output` are
+  recognized (single-dash aliases `-flow`, `-flow=`, `-resume`, `-resume=`,
+  `-save-output` are also accepted); `--` ends flag parsing. See
+  [Use Alurai in OpenCode chat](04-using-in-opencode.md#flag-parsing).
   `--save-output=true` is not supported in chat.
 
 ## `run` flags
@@ -43,13 +46,13 @@ Rules:
 | Flag | Default | Meaning |
 |---|---|---|
 | `-input` | `""` | Value for `{{ .Input }}` |
-| `-dir` | `.` | Project root; OpenCode runs here and (with `-save-output`) `.alurai/runs/` is created here. Must exist and be a directory. Relative `-flow` paths and relative `{{ .File "path" }}`/`prompt_file` paths in step prompts resolve against this directory |
+| `-dir` | `.` | Project root; OpenCode runs here and `.alurai/runs/` is created here. Must exist and be a directory. Relative `-flow` paths and relative `{{ .File "path" }}`/`prompt_file` paths in step prompts resolve against this directory |
 | `-timeout` | `0` | Per-step attempt timeout; `0` disables it (no deadline); each retry attempt gets a fresh timeout; negative is invalid |
 | `-harness` | `opencode` | Harness to use; MVP only supports `opencode` |
 | `-bin` | `opencode` | Path/name of the OpenCode executable |
 | `-log-level` | `info` | `debug\|info\|warn\|error` for `alurai.log.jsonl` (written only with `-save-output`); other values = exit 2 |
 | `-parent-session` | `""` | OpenCode parent session ID; runs each step as a native child session via `opencode api` instead of `opencode run` (used by `/run-flow`) |
-| `-save-output` | `false` | Save run artifacts under `.alurai/runs/<run-id>/` (flow snapshot, `run.json`, per-attempt artifacts, log). Rendered `NN_<id>.prompt.txt` includes content inserted by `.File` and the rendered `prompt_file` skill template, while `alurai.log.jsonl` never contains prompt or file content. Repeated attempts (loop, retry, failure goto) use `NN_<id>.attempt-N.*`. When false, nothing is written under `.alurai/runs/` and reports show `artifacts: not saved` |
+| `-save-output` | `false` | Also save full artifacts under `.alurai/runs/<run-id>/` (per-attempt prompt, output, events, stderr, and `alurai.log.jsonl`). Core state (`run.json`, flow snapshot, successful step outputs, lock) is always saved; without this flag no prompt/events/stderr/log files exist and reports show `artifacts: core-only`. Rendered `NN_<id>.prompt.txt` includes content inserted by `.File` and the rendered `prompt_file` skill template, while `alurai.log.jsonl` never contains prompt or file content. Repeated attempts (loop, retry, failure goto, resume) use `NN_<id>.attempt-N.*` |
 | `-flow` | `""` | Select the flow: bare filename (e.g. `ringkas-dokumen.yaml`) is searched in `<dir>/.alurai/flows/` then global `flows/`; a path resolves relative to `-dir` or absolute; never falls back to default `flow.yaml`; cannot be combined with positional `flow.yaml`; empty value invalid; repeated flag uses last value |
 
 See [Flow resolution](05-flow-resolution.md) for the full lookup rules and
@@ -73,8 +76,8 @@ deterministic sample values for required fields of prior steps and the zero
 configuration, `prompt`/`prompt_file` misuse, or template/file references fail
 with exit code `1` and a clear error on stderr.
 
-No new CLI flags are introduced for `.File`, `prompt_file`, validated JSON
-output, or `on_failure`; `validate` has no `-dir` flag. It resolves and reads
+No CLI flags are added for `.File`, `prompt_file`, validated JSON output, or
+`on_failure`; `validate` has no `-dir` flag. It resolves and reads
 every file referenced by `{{ .File "path" }}` or `prompt_file` in every step,
 using the current working directory as the project root for relative paths
 (even when the flow file itself is selected with an absolute path from another
@@ -93,13 +96,13 @@ fails `run` with exit code `1` and only an error on stderr, without calling the
 harness, writing a run report, or creating `.alurai/runs/`. At runtime, a step
 whose final output does not satisfy its validated JSON contract fails that
 attempt; the effective `on_failure` policy may retry it or jump on failure, and
-without `on_failure` the run fails fast (exit code `1`). With `-save-output`,
-its artifacts are still written per attempt (including raw invalid output);
-`run.json`, logs, stderr, and the failure report remain free of raw
-output/field values/undeclared field names (log-safe failure errors are used for
-`.Failure.Error` and logs). A run that recovers via retry/`on_failure` `goto`
-exits `0` and reports `status: succeeded` with failed attempts still listed in
-`steps:`/`run.json`.
+without `on_failure` the run fails fast (exit code `1`). Core state is always
+written per attempt; with `-save-output`, full artifacts are also written per
+attempt (including raw invalid output). `run.json`, logs, stderr, and the
+failure report remain free of raw invalid output/field values/undeclared field
+names (log-safe failure errors are used for `.Failure.Error` and logs). A run
+that recovers via retry/`on_failure` `goto` exits `0` and reports `status:
+succeeded` with failed attempts still listed in `steps:`/`run.json`.
 
 ## Validated JSON output
 
@@ -134,9 +137,56 @@ syntax, validation, template rules, and privacy notes. Not supported:
 expressions, jitter, per-step timeout overrides, conditions referencing other
 steps, OR conditions, human approval gates, and full JSON Schema.
 
-`run` reports and artifacts can contain raw model output (including validated
-JSON values and loop feedback) on success or with `-save-output`; treat
-`.alurai/runs/` and the report as sensitive local data.
+`run` always saves core state/output under `.alurai/runs/<run-id>/`; with
+`-save-output` it also saves prompt/events/stderr/log artifacts. Reports,
+core state, and artifacts can contain raw model output (including validated
+JSON values and loop feedback); treat `.alurai/runs/` and the report as
+sensitive local data and exclude `.alurai/runs/` from git.
+
+## `resume` flags
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `-dir` | `.` | Project root containing `.alurai/runs/`; must exist and be a directory; relative `prompt_file`/`.File`/`flow.yaml` snapshot validation resolves here |
+| `-timeout` | stored value | Override the run's stored per-step timeout for attempts after resume; `0` disables it; negative is invalid (exit `2`). Without the flag, the timeout saved at run creation (or last override) is used |
+| `-log-level` | `info` | `debug\|info\|warn\|error` for the operational log (written when full artifacts are enabled); other values exit `2` |
+| `-save-output` | `false` | OR-enable full artifacts (prompt, events, stderr, log) for attempts after resume. A run created with `-save-output` keeps it even if omitted; this flag never disables a stored `true` |
+| `-parent-session` | `""` | OpenCode parent session ID for native child sessions on new attempts; also filters automatic candidate selection to that parent session. The stored `parent_session_id` in `run.json` is not overwritten by resume. Without the flag, new attempts use the terminal harness |
+| `-check` | `false` | Run only candidate selection/pre-check and print safe JSON; no state/file changes, no lock, no report, no harness call. Exits `0` only when exactly one valid run is selected |
+| `[run-id]` | auto | Optional safe run ID (`[A-Za-z0-9][A-Za-z0-9._-]{0,127}`). With it, only that run in `-dir` is considered; without it, the 0/1/more-than-1 rule applies |
+
+`resume` does not accept `-flow`, `-input`, `-bin`, or `-harness`; unknown
+flags or more than one positional argument exit `2`. It invokes `opencode`
+from `PATH`.
+
+Candidate selection:
+
+- **0 candidates** (no run id): exit `1`, `no resumable run`.
+- **1 candidate** (no run id): resumed automatically.
+- **More than 1 candidate** (no run id): never auto-selected; prints a
+  deterministic list with safe metadata (`run_id`, flow name, status,
+  `last_step`, `progress`, `updated_at`), exits `1`, and asks for a run ID. The
+  list never includes input, prompts, raw output, feedback, or raw errors.
+- **Explicit run ID**: must exist in `-dir`, belong to this project, not have
+  status `succeeded`, and not be locked by an active process. Invalid/unsafe,
+  missing, succeeded, locked, or corrupt-state runs are rejected with exit `1`
+  without calling the harness or modifying state.
+
+Resume uses the saved `flow.yaml` snapshot (validated offline against `-dir`),
+not the latest project flow file; `prompt_file` and `.File` references are read
+again per new attempt. Already succeeded steps are not rerun; failed or
+interrupted steps run again as new attempts with the next attempt number and
+the same `run_id`. `route` and failure-jump counters are not reset (so
+`max_rounds` still applies and an exhausted limit fails safely); the retry
+budget is fresh for a step execution started after resume; restored `.Loop`,
+`.Failure`, `.Steps.<id>.Output`, and `.Steps.<id>.JSON` keep following prompts
+identical. Corrupt/missing state or output files (including output over 64 MiB
+or an invalid JSON contract) are rejected safely before the harness is called.
+A stale lock from a dead owner is cleared on Unix after taking the OS lock;
+non-Unix locks fail closed while present. A resumed run that completes exits
+`0`; post-resume failures follow the normal report/exit rules. There is no
+`alurai runs list` or `alurai runs clean` command yet; delete old
+`.alurai/runs/<run-id>/` directories manually.
 
 ## `install-command` flags
 
@@ -153,6 +203,6 @@ for when and how to run `install-command`.
 
 | Code | Meaning |
 |---|---|
-| `0` | Success (`validate` OK / `run` completed all steps, including a recovered retry or `on_failure` `goto` / command installed) |
-| `1` | Validation failure, exhausted step failure, timeout, runtime/IO error, exhausted `route`/`on_failure` rounds, existing integration file without `-force` |
-| `2` | Invalid CLI usage (bad flag/argument, missing `-dir`, etc.) |
+| `0` | Success (`validate` OK / `run` completed all steps, including a recovered retry or `on_failure` `goto` / `resume` completed or `-check` found exactly one valid run / command installed) |
+| `1` | Validation failure, exhausted step failure, timeout, runtime/IO error, exhausted `route`/`on_failure` rounds, rejected/unresumable run (`resume`: no candidates, ambiguous multiple candidates listed, explicit run missing/succeeded/locked/corrupt), existing integration file without `-force` |
+| `2` | Invalid CLI usage (bad flag/argument, missing `-dir`, negative `-timeout`, invalid `-log-level`, etc.) |

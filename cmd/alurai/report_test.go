@@ -31,6 +31,7 @@ func TestFormatRunReport(t *testing.T) {
 			"run_id: 20261220T123045Z-a1b2c3d4\n" +
 			"flow: ecommerce-feature\n" +
 			"steps: plan=succeeded, implement=succeeded\n" +
+			"state: /project/.alurai/runs/20261220T123045Z-a1b2c3d4/\n" +
 			"artifacts: /project/.alurai/runs/20261220T123045Z-a1b2c3d4/\n" +
 			"output:\n" +
 			"final output\n"
@@ -55,6 +56,7 @@ func TestFormatRunReport(t *testing.T) {
 			"steps: plan=succeeded, implement=failed\n" +
 			"failed_step: implement\n" +
 			"error: step #2 \"implement\": opencode exited with code 1\n" +
+			"state: .alurai/runs/20261220T123045Z-a1b2c3d4/\n" +
 			"artifacts: .alurai/runs/20261220T123045Z-a1b2c3d4/\n"
 		if got != want {
 			t.Errorf("failure report:\ngot:\n%s\nwant:\n%s", got, want)
@@ -117,16 +119,20 @@ func TestFormatRunReport(t *testing.T) {
 			Steps:    stepsOK,
 			Output:   "final output",
 		}
-		got := formatRunReport(res, nil, "", false)
+		got := formatRunReport(res, nil, ".alurai/runs/20261220T123045Z-a1b2c3d4", false)
 		want := "status: succeeded\n" +
 			"run_id: 20261220T123045Z-a1b2c3d4\n" +
 			"flow: ecommerce-feature\n" +
 			"steps: plan=succeeded, implement=succeeded\n" +
-			"artifacts: not saved\n" +
+			"state: .alurai/runs/20261220T123045Z-a1b2c3d4/\n" +
+			"artifacts: core-only\n" +
 			"output:\n" +
 			"final output\n"
 		if got != want {
-			t.Errorf("unsaved success report:\ngot:\n%s\nwant:\n%s", got, want)
+			t.Errorf("core-only success report:\ngot:\n%s\nwant:\n%s", got, want)
+		}
+		if strings.Contains(got, "not saved") {
+			t.Errorf("core-only report must not claim nothing was saved:\n%s", got)
 		}
 	})
 
@@ -138,16 +144,17 @@ func TestFormatRunReport(t *testing.T) {
 			Steps:      stepsFailed,
 			FailedStep: "implement",
 		}
-		got := formatRunReport(res, errors.New(`step #2 "implement": failed`), "", false)
+		got := formatRunReport(res, errors.New(`step #2 "implement": failed`), ".alurai/runs/20261220T123045Z-a1b2c3d4", false)
 		want := "status: failed\n" +
 			"run_id: 20261220T123045Z-a1b2c3d4\n" +
 			"flow: ecommerce-feature\n" +
 			"steps: plan=succeeded, implement=failed\n" +
 			"failed_step: implement\n" +
 			"error: step #2 \"implement\": failed\n" +
-			"artifacts: not saved\n"
+			"state: .alurai/runs/20261220T123045Z-a1b2c3d4/\n" +
+			"artifacts: core-only\n"
 		if got != want {
-			t.Errorf("unsaved failure report:\ngot:\n%s\nwant:\n%s", got, want)
+			t.Errorf("core-only failure report:\ngot:\n%s\nwant:\n%s", got, want)
 		}
 	})
 }

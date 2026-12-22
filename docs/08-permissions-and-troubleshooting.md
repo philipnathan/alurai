@@ -27,9 +27,11 @@
   active Alurai child IDs. Chat output shows the final step's Markdown plus
   safe metadata; raw report/stdout/stderr and `exit_code: 0` are not displayed.
 - In terminal mode `--archived` keeps per-step sessions out of prominent session
-  lists while recording `session_id` in `run.json` when artifacts are saved. In
-  `/run-flow` child-session mode, sessions are intentionally visible as
-  subagents and their IDs are stored in `run.json` when `--save-output` is used.
+  lists while recording `session_id` in `run.json`; core run state is always
+  saved. In `/run-flow` child-session mode, sessions are intentionally visible
+  as subagents and their IDs are stored in `run.json` (always saved; full
+  artifacts with `--save-output`). Treat `.alurai/runs/` as sensitive local
+  data and exclude it from git.
 
 ## File includes (`.File`, `prompt_file`) and repository rules
 
@@ -50,13 +52,16 @@ bounded read.
   send its content to the model. Review flow files and step skill files from
   PRs/branches before running them, and do not use untrusted flows in CI with
   production secrets.
-- With `-save-output`, the rendered prompt (including `.File` content and the
-  rendered `prompt_file` template) is stored in
-  `.alurai/runs/<run-id>/NN_<id>.prompt.txt` (or `.attempt-N.prompt.txt`). Treat
-  `.alurai/runs/` as sensitive local data and do not commit it (add
-  `.alurai/runs/` to `.gitignore`). `alurai.log.jsonl` never contains prompt or
-  file content. The `flow.yaml` snapshot records the `prompt_file` path but not
-  the skill file's bytes; prompt/skill files are read again each attempt.
+- Core run state is always saved under `.alurai/runs/<run-id>/` and can contain
+  your input, raw model output, and validated JSON values; treat it as
+  sensitive local data and exclude `.alurai/runs/` from git. With
+  `-save-output`, the rendered prompt (including `.File` content and the
+  rendered `prompt_file` template) is also stored in
+  `.alurai/runs/<run-id>/NN_<id>.prompt.txt` (or `.attempt-N.prompt.txt`).
+  `alurai.log.jsonl` never contains prompt or file content. The `flow.yaml`
+  snapshot always records the `prompt_file` path but not the skill file's
+  bytes; prompt/skill files are read again each attempt (including after
+  resume).
 - The content is data for the template engine (or template source for
   `prompt_file`) but still text for the model: untrusted repo content can act
   as indirect prompt injection. Only include files you trust and keep OpenCode
@@ -101,10 +106,14 @@ claim, not a security guarantee. Treat all model output as untrusted data.
   output, JSON snippets, field values, actual types, or undeclared field names.
   This applies to stderr, the failure report, `run.json`, `.Failure.Error`, and
   `alurai.log.jsonl`.
-- With `-save-output`, the four artifact files for every failed attempt are
-  still written and `NN_<id>.output.txt` (or `.attempt-N.output.txt`) keeps the
-  raw invalid output for local diagnosis; without `-save-output`, nothing is
-  written under `.alurai/runs/`.
+- Core run state (`run.json`, flow snapshot, successful step output files,
+  lock) is always stored, including for failed attempts' safe error metadata;
+  the validated JSON values of successful steps are recorded in `run.json`'s
+  resume state. With `-save-output`, the four artifact files for every failed
+  attempt are also written and `NN_<id>.output.txt` (or `.attempt-N.output.txt`)
+  keeps the raw invalid output for local diagnosis. Without `-save-output`, no
+  prompt/events/stderr/log files are created and failed attempts have no output
+  file; the run directory still exists for resume.
 - Substituted `.JSON` values appear in later prompts, `NN_<id>.prompt.txt`
   artifacts, terminal-mode process argv, and possibly the success report (which
   still prints the last step's output). Treat prompts, reports, and saved
@@ -156,17 +165,19 @@ to an earlier step when validated fields match (`when`), bounded by
   injection or control characters. Treat it as untrusted data, keep rework
   prompts guarded, bound `max_rounds`, and do not treat a model `verdict` as a
   security guarantee.
-- With `-save-output`, each attempt has separate artifacts
-  (`NN_<id>.*` for attempt 1, `NN_<id>.attempt-N.*` for later attempts) and its
-  own `run.json` entry with additive `attempt`, `retry_attempt`, `loop_from`,
-  `loop_round`, `failure_from`, and `failure_round` fields. Logs contain only
-  operational metadata (`step_id`, `step_index`, `attempt`, `retry_attempt`,
-  `loop_from`, `loop_round`, `failure_from`, `failure_round`, `route_index`,
-  `target`, `round`, `max_rounds`, `failure_target`, `failure_round`,
-  `max_attempts`, `retry_in_ms`) and never prompts, feedback, JSON values, raw
-  output, NDJSON, or stderr. Prompt/output artifacts and the success report
-  `output:` can still contain sensitive model data; loops/retries may create
-  multiple such local copies. New run directories use owner-only `0700`
+- Each attempt has its own `run.json` entry with additive `attempt`,
+  `retry_attempt`, `loop_from`, `loop_round`, `failure_from`, and
+  `failure_round` fields; state is always saved so an interrupted or failed run
+  can be resumed. With `-save-output`, each attempt also has separate artifacts
+  (`NN_<id>.*` for attempt 1, `NN_<id>.attempt-N.*` for later attempts and
+  resume attempts). Logs contain only operational metadata (`step_id`,
+  `step_index`, `attempt`, `retry_attempt`, `loop_from`, `loop_round`,
+  `failure_from`, `failure_round`, `route_index`, `target`, `round`,
+  `max_rounds`, `failure_target`, `failure_round`, `max_attempts`,
+  `retry_in_ms`) and never prompts, feedback, JSON values, raw output, NDJSON,
+  or stderr. Prompt/output artifacts, core output files, and the success report
+  `output:` can still contain sensitive model data; loops/retries/resume may
+  create multiple such local copies. New run directories use owner-only `0700`
   permissions and run files `0600`.
 - Not included: `type: shell`, `continue`/skip-on-failure, retry
   conditions/error-type expressions, backoff jitter, per-step timeout
@@ -184,8 +195,10 @@ to an earlier step when validated fields match (`when`), bounded by
   retried; cancellation also stops an in-progress retry delay.
 - A retry re-runs the whole step execution after a fresh prompt render and fresh
   timeout. Keep side-effecting steps idempotent or place them after validation;
-  prompts, outputs, and retried attempts may create duplicate sensitive local
-  artifacts.
+  prompts, outputs, state, and retried attempts may create duplicate sensitive
+  local data under `.alurai/runs/`. Resume follows the same rule: succeeded
+  steps are not rerun, while a failed/interrupted step runs as a new attempt
+  with a fresh retry budget; route/failure counters are not reset.
 - `on_failure.action: abort` (default) fails the run after the last attempt.
   `action: goto` jumps to another step at most `max_rounds` times; unlike
   `route`, the target may be earlier or later (not the current step), and a
@@ -199,6 +212,44 @@ to an earlier step when validated fields match (`when`), bounded by
   can still contain model/provider error messages; treat it as untrusted data.
   Validate dry-runs with the zero failure context, so guard recovery blocks
   with `{{ if .Failure.Step }}`.
+
+## Resume safety, state, and limits
+
+- Resume uses only what is stored under `.alurai/runs/<run-id>/`: the
+  `flow.yaml` snapshot (validated offline against `-dir`), `run.json` resume
+  cursor, and stored step output files. Changes to the project flow YAML after
+  the run started are not loaded on resume. `prompt_file`/skill files and
+  `{{ .File "path" }}` files are still read again for each new attempt, so
+  changes to those files are visible on resume; the same 1 MiB and
+  regular-readable-file rules apply.
+- Missing, malformed, or inconsistent state is rejected fail-closed before any
+  harness call or state rewrite: missing/corrupt `run.json`, missing/invalid
+  `flow.yaml`, missing/modified/oversized output files (the schema is
+  re-validated when the step has an `output` contract), wrong attempt
+  references, or an exhausted/invalid counter state. `run.json` is bounded to
+  16 MiB, `flow.yaml` to 1 MiB, each stored output read to 64 MiB, and `lock`
+  to 64 bytes.
+- A per-run `lock` (owner PID plus advisory lock on Unix) prevents resuming a
+  run that another active process owns. A stale lock left by a dead PID is
+  cleared on Unix after taking the OS lock. On non-Unix systems the fallback
+  fails closed while any lock file exists and does not automatically clear
+  stale locks. Malformed or symlinked lock/state files fail closed; state is
+  written atomically (output files before the `run.json` that references
+  them). A `succeeded` run cannot be resumed.
+- Core state under `.alurai/runs/` is always sensitive: `run.json` contains
+  `input`, step errors, and resume state (including validated JSON values of
+  successful steps with an `output` contract), and output files contain raw
+  model answers. Add `.alurai/runs/` to `.gitignore`, do not share it, and
+  remember there is no encryption at rest or automatic cleanup. Owner-only
+  `0700` directories and `0600` files limit other local users, not local
+  processes or backups. `alurai runs list`/`clean`/retention features are not
+  included yet.
+- The run lock is per run, not per project: two runs in the same project that
+  modify the same files are not coordinated and remain unsupported. Cancellation
+  stops the active attempt and never retries or jumps.
+- Resume is invokable only via `alurai resume` or `/run-flow --resume` /
+  `/run-flow --resume=<run-id>`. A plain chat message such as `lanjutkan` is
+  not treated as a resume command.
 
 ## Troubleshooting
 
@@ -231,7 +282,13 @@ If `/run-flow` reports that `alurai` or the `alurai_run` tool is missing:
 | `/run-flow` replies without running the flow | The current agent must call `alurai_run` once after the hidden instruction injected into the normal `/run-flow ...` chat prompt; retry, or use `alurai run` from the terminal for a guaranteed trigger |
 | `/run-flow` shows notice rows or no normal user chat bubble | The installed plugin is older and still submits synthetic notices. Upgrade the binary, run `alurai install-command -force` (or `-global -force`) so the embedded plugin uses a regular `session.prompt` user message, and reload OpenCode |
 | `alurai_run` says `no pending /run-flow invocation for this session` | The agent called the tool without a bound `/run-flow` command, after the 10-minute pending expiry, or after a previous call already consumed it. Start the request with `/run-flow` again |
-| Subagent steps do not appear in the panel | Check the plugin is installed and that the flow ran with `-parent-session`; inspect the report (or `run.json` step `session_id` when `--save-output` was used) and `GET /api/session?parentID=<chat-session>` |
+| Subagent steps do not appear in the panel | Check the plugin is installed and that the flow ran with `-parent-session`; inspect the report (or `run.json` step `session_id`, which is always saved in core state) and `GET /api/session?parentID=<chat-session>` |
+| `/run-flow --resume` fails with `no resumable run found` | No unfinished run exists for this project and chat session (or none with valid state). Start a new `/run-flow`; resume does not accept input, so a completed run cannot be resumed |
+| `/run-flow --resume` prints a candidate list and asks for a run ID | More than one resumable run matches the project and chat session; Alurai never picks automatically. Copy a listed `run_id` and run `/run-flow --resume=<run-id>` |
+| `/run-flow --resume` says `--resume cannot be combined with input` / `--flow` | `/run-flow --resume` takes no input and no `--flow`; use `/run-flow --resume` or `/run-flow --resume=<run-id>` alone (optionally with `--save-output`) |
+| `/run-flow --resume` rejects a run as not belonging to this session / no console | Explicit `--resume=<run-id>` only resumes a run whose `parent_session_id` is this chat session and project; start or resume the run from that chat, or use terminal `alurai resume -dir <project> <run-id>` |
+| `/run-flow --resume=` fails | `--resume=` requires a non-empty safe run ID; use `/run-flow --resume=<run-id>` or bare `/run-flow --resume` for the single matching run |
+| Plain chat message `lanjutkan`/`resume` does not continue a run | Plain chat messages are not intercepted; use `/run-flow --resume` or `/run-flow --resume=<run-id>` |
 | `/run-flow --flow` fails with `--flow requires a non-empty path` | The chat command requires a value (`--flow <path>` or `--flow=<path>`); the error is reported before any model turn or run. Paths with spaces in chat are not supported reliably; use the terminal |
 | `--flow` fails on an older `alurai` binary (`flag provided but not defined: -flow`) | Upgrade the `alurai` binary before installing the new plugin, then run `alurai install-command -force` and reload OpenCode |
 | Chat still shows raw report fields, `exit_code: 0`, or `<background-result kind="subagent">` after upgrading | The installed plugin or `alurai` binary is older/mismatched. Upgrade both, run `alurai install-command -force` (or `-global -force`) so the embedded plugin matches, and reload OpenCode (`opencode reload` / `/reload`). Old plugin + new binary skips chat formatting; new plugin + old binary skips inbox cleanup. If a pending notification already arrived before cleanup, it may remain in stored transcript history; the scoped context hook still prevents the model from replying to verified Alurai notifications (child IDs are retained for 10 minutes after the run) |
@@ -293,5 +350,14 @@ If `/run-flow` reports that `alurai` or the `alurai_run` tool is missing:
 | `error: step #N "...": step timeout exceeded: opencode did not finish within the time limit` | Only when `-timeout` was set above `0`; the step exceeded that limit. Increase `-timeout`, disable it with `0`, or split the step |
 | `step #N "...": run canceled` | The run context was interrupted (`Ctrl+C`/signal or a canceled tool); terminal mode sends `SIGINT` to OpenCode, child-session mode calls the child session's `/interrupt` endpoint |
 | `tool_errors` > 0 in `run.json` | A tool action was rejected (`ask`/deny permission); configure OpenCode permissions or adjust the prompt not to use that tool |
-| `artifacts: not saved` in the report | Normal default (`-save-output` false): no run files were written. Use `-save-output` (or `/run-flow --save-output ...`) when you want artifacts/logs, then delete old `.alurai/runs/<run-id>/` folders yourself |
+| `artifacts: core-only` in the report | Normal without `-save-output`: core state and successful step outputs were saved under the listed `state:` directory, but prompt/events/stderr/log files were not. Use `-save-output` (or `/run-flow --save-output ...`) when you need full artifacts/logs; run directories are never deleted automatically |
+| `artifacts:` shows the run directory path | Full artifacts were enabled (`-save-output` now or stored on the run); prompts, events, stderr, and `alurai.log.jsonl` are present beside core state |
+| `error: no resumable run found in "..."` / `error: multiple resumable runs found; pass a run-id` | Resume candidate selection: 0 unfinished runs is an error; more than 1 prints safe `run_id`/flow/status/progress metadata and requires an explicit `alurai resume <run-id>`. It never auto-selects when ambiguous |
+| `error: run "..." has already succeeded; start a new run instead` | A completed run cannot be resumed; start `alurai run` (or `/run-flow`) for new work |
+| `error: run "..." is locked by process N` / `locked by an active process` | Another `alurai` process owns that run. Wait for it to finish or stop it; a stale lock from a dead PID is cleared automatically on Unix. On non-Unix, remove the stale `lock` only after confirming no owner process is running |
+| `error: invalid run id syntax` / `run "..." not found in this project` | The positional `run-id` must match `[A-Za-z0-9][A-Za-z0-9._-]{0,127}` and exist under the `-dir` project's `.alurai/runs/`. An empty `""` argument is rejected, never treated as auto-select |
+| `error: run "..." has invalid or unsupported resume state` / `cannot restore output for step ...` | `run.json`, `flow.yaml` snapshot, or a stored step output is missing, modified, invalid for its JSON schema, or over the size limits (16 MiB `run.json`, 1 MiB snapshot, 64 MiB output). Resume refuses to guess or overwrite state; recreate the run or restore the files from backup if you have them |
+| `alurai resume` rejects `-flow`/`-input`/`-bin`/`-harness` or unknown flags | `resume` takes only `-dir`, `-timeout`, `-log-level`, `-save-output`, `-parent-session`, `-check`, and optional `[run-id]`; it reads flow/input from state and uses `opencode` from `PATH`. Invalid usage exits `2` |
+| `resume` fails after changing the flow YAML file | Resume deliberately uses the saved `flow.yaml` snapshot, not the edited project flow. `prompt_file`/`.File` files are re-read per new attempt; if those changed, fix/restore them or start a new run |
+| `prompt_file`/`.File` error on resume | New attempts re-load those files with the same limits (regular readable file ≤ 1 MiB); fix the file/path. Prompt errors are not retried |
 | Unexpected output/step behavior | Rerun with `-save-output -log-level debug`, then inspect `NN_<id>.prompt.txt`, `NN_<id>.output.txt`, `NN_<id>.events.ndjson` (and `.attempt-N.*` for repeated attempts), and logs. Raw output/values appear only in raw artifacts (when saved) and successful reports, never in `run.json` errors or the operational log |

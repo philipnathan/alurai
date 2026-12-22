@@ -115,6 +115,7 @@ function successReport(options: {
   runId?: string
   flow?: string
   steps?: string
+  state?: string
   artifacts?: string
   output?: string
 } = {}): string {
@@ -124,16 +125,15 @@ function successReport(options: {
     options.steps ?? "plan=succeeded, implement=succeeded"
   const artifacts = options.artifacts ?? "not saved"
   const output = options.output ?? MARKDOWN_OUTPUT
-  return [
+  const lines = [
     "status: succeeded",
     `run_id: ${runId}`,
     `flow: ${flow}`,
     `steps: ${steps}`,
-    `artifacts: ${artifacts}`,
-    "output:",
-    output,
-    "",
-  ].join("\n")
+  ]
+  if (options.state !== undefined) lines.push(`state: ${options.state}`)
+  lines.push(`artifacts: ${artifacts}`, "output:", output, "")
+  return lines.join("\n")
 }
 
 function failureReport(options: {
@@ -142,6 +142,7 @@ function failureReport(options: {
   steps?: string
   failedStep?: string
   error?: string
+  state?: string
   artifacts?: string
 } = {}): string {
   const runId = options.runId ?? "20261222T010203Z-qa000002"
@@ -160,6 +161,7 @@ function failureReport(options: {
   lines.push(
     `error: ${options.error ?? 'step #2 "review": invalid JSON output SENTINEL_ERROR_QA'}`,
   )
+  if (options.state !== undefined) lines.push(`state: ${options.state}`)
   lines.push(`artifacts: ${artifacts}`)
   return `${lines.join("\n")}\n`
 }
@@ -190,9 +192,13 @@ beforeAll(() => {
       "  exit 0",
       "fi",
       'if [ -n "$FAKE_ARGV_FILE" ]; then',
-      "  printf 'fake-alurai' > \"$FAKE_ARGV_FILE\"",
+      '  if [ -s "$FAKE_ARGV_FILE" ]; then printf "\\n" >> "$FAKE_ARGV_FILE"; fi',
+      "  printf 'fake-alurai' >> \"$FAKE_ARGV_FILE\"",
       '  for arg in "$@"; do printf \' [%s]\' "$arg" >> "$FAKE_ARGV_FILE"; done',
-      "  printf '\\n' >> \"$FAKE_ARGV_FILE\"",
+      "fi",
+      'if [ "$1" = "resume" ] && [ "$2" = "-check" ]; then',
+      '  if [ -n "$FAKE_RESUME_CHECK_FILE" ]; then cat "$FAKE_RESUME_CHECK_FILE"; fi',
+      '  exit "${FAKE_RESUME_CHECK_EXIT:-0}"',
       "fi",
       'if [ -n "$FAKE_SPAWN_COUNT_FILE" ]; then',
       "  n=0",
@@ -2024,5 +2030,525 @@ describe("/run-flow --flow flag parsing and forwarding", () => {
     await h.tool.execute({ input: "ignored" }, toolContext())
     expect(h.argv()).toContain("[-flow] [.alurai/flows/a.yaml]")
     expect(h.argv()).toContain("[-input] [isi]")
+  })
+})
+
+function resumeCheckPayload(options: {
+  ok?: boolean
+  reason?: string
+  selectedRunId?: string
+  candidates?: Array<{
+    run_id: string
+    parent_session_id?: string
+    flow_name?: string
+    status?: string
+    last_step?: string
+    progress?: string
+    updated_at?: string
+  }>
+} = {}): Record<string, unknown> {
+  return {
+    mode: "check",
+    ok: options.ok ?? true,
+    reason: options.reason ?? "",
+    selected_run_id: options.selectedRunId ?? "",
+    candidates: (options.candidates ?? []).map((c) => ({
+      run_id: c.run_id,
+      flow_name: c.flow_name ?? "resume-flow",
+      status: c.status ?? "failed",
+      last_step: c.last_step ?? "implement",
+      progress: c.progress ?? "steps=2 next=implement",
+      updated_at: c.updated_at ?? "2026-12-22T01:02:03Z",
+      parent_session_id: c.parent_session_id ?? "ses_test",
+    })),
+  }
+}
+
+function writeResumeCheck(payload: unknown): string {
+  return writeTextFile("resume-check", JSON.stringify(payload))
+}
+
+describe("resume flags and pre-check integration", () => {
+  const resumeId = "20261222T010203Z-rs000001"
+  const autoCheck = resumeCheckPayload({
+    selectedRunId: resumeId,
+    candidates: [{ run_id: resumeId }],
+  })
+
+  const validCases: Array<{
+    name: string
+    typed: string
+    explicit: boolean
+    saveOutput: boolean
+  }> = [
+    {
+      name: "auto --resume",
+      typed: "/run-flow --resume",
+      explicit: false,
+      saveOutput: false,
+    },
+    {
+      name: "explicit --resume=<id>",
+      typed: `/run-flow --resume=${resumeId}`,
+      explicit: true,
+      saveOutput: false,
+    },
+    {
+      name: "single-dash -resume",
+      typed: "/run-flow -resume",
+      explicit: false,
+      saveOutput: false,
+    },
+    {
+      name: "single-dash -resume=<id> with save-output",
+      typed: `/run-flow -resume=${resumeId} --save-output`,
+      explicit: true,
+      saveOutput: true,
+    },
+    {
+      name: "--save-output --resume",
+      typed: "/run-flow --save-output --resume",
+      explicit: false,
+      saveOutput: true,
+    },
+  ]
+
+  for (const tc of validCases) {
+    test(`parses ${tc.name}, binds pending, and spawns resume argv`, async () => {
+      const h = await createHarness()
+      const checkFile = writeResumeCheck(autoCheck)
+      await withEnv(
+        { FAKE_RESUME_CHECK_FILE: checkFile, FAKE_RESUME_CHECK_EXIT: "0" },
+        async () => {
+          const payload = await runFlow(h, tc.typed)
+          expect(payload.text).toBe(tc.typed)
+          const instruction = instructionFromPrompt(payload)
+          expect(instruction).toContain("resume invocation")
+          if (tc.explicit) expect(instruction).toContain(resumeId)
+          else expect(instruction).toContain("automatic single candidate")
+          expect(instruction).not.toContain("exit_code")
+          const result = await h.tool.execute(
+            { input: "model-supplied", save_output: !tc.saveOutput },
+            toolContext(),
+          )
+          expect(result.content).toContain("**Status:** succeeded")
+          expect(h.spawnCount()).toBe(1)
+          const lines = h.argv().split("\n")
+          expect(lines.length).toBe(2)
+          expect(lines[0]).toContain("[resume] [-check] [-dir] [.]")
+          if (tc.explicit) {
+            expect(lines[0]).not.toContain("[-parent-session]")
+            expect(lines[0]).toContain(`[${resumeId}]`)
+          } else {
+            expect(lines[0]).toContain("[-parent-session] [ses_test]")
+          }
+          expect(lines[1]).toContain(
+            "[resume] [-parent-session] [ses_test] [-dir] [.]",
+          )
+          if (tc.saveOutput) expect(lines[1]).toContain("[-save-output]")
+          else expect(lines[1]).not.toContain("[-save-output]")
+          if (tc.explicit) expect(lines[1]).toContain(`[${resumeId}]`)
+          else expect(lines[1]).not.toContain(`[${resumeId}]`)
+          expect(lines[1]).not.toContain("[-input]")
+          expect(lines[1]).not.toContain("[-flow]")
+          expect(lines[1]).not.toContain("model-supplied")
+          // Pending consumed exactly once.
+          const second = await h.tool.execute({ input: "x" }, toolContext())
+          expect(second.content).toContain("no pending /run-flow invocation")
+        },
+      )
+    })
+  }
+
+  const invalidResumeCommands = [
+    "/run-flow --resume input",
+    "/run-flow --resume --flow some.yaml",
+    "/run-flow -resume --flow=some.yaml",
+    `/run-flow --resume=${resumeId} extra input`,
+    "/run-flow --resume=",
+    "/run-flow -resume=",
+    "/run-flow --resume=../evil",
+    "/run-flow --resume=a/b",
+    "/run-flow --resume=bad space",
+  ]
+  for (const typed of invalidResumeCommands) {
+    test(`rejects invalid resume combination ${JSON.stringify(typed)}`, async () => {
+      const h = await createHarness()
+      await expect(
+        h.command.execute({
+          sessionID: "ses_test",
+          prompt: { text: typed },
+          delivery: "immediate",
+        }),
+      ).rejects.toThrow("/run-flow:")
+      expect(h.prompts).toHaveLength(0)
+      expect(h.spawnCount()).toBe(0)
+      expect(h.argv()).toBe("")
+    })
+  }
+
+  test("separator keeps --resume as literal run input", async () => {
+    const h = await createHarness()
+    const payload = await runFlow(h, "/run-flow -- --resume")
+    expect(requestFromInstruction(instructionFromPrompt(payload))).toEqual({
+      input: "--resume",
+      save_output: false,
+    })
+  })
+
+  test("auto pre-check 0 candidates fails before synthetic without spawn", async () => {
+    const h = await createHarness()
+    const checkFile = writeResumeCheck(
+      resumeCheckPayload({
+        ok: false,
+        reason: "no_resumable_run",
+        candidates: [],
+      }),
+    )
+    await withEnv(
+      { FAKE_RESUME_CHECK_FILE: checkFile, FAKE_RESUME_CHECK_EXIT: "1" },
+      async () => {
+        await expect(
+          h.command.execute({
+            sessionID: "ses_test",
+            prompt: { text: "/run-flow --resume" },
+            delivery: "immediate",
+          }),
+        ).rejects.toThrow("/run-flow: no resumable run found")
+        expect(h.prompts).toHaveLength(0)
+        expect(h.spawnCount()).toBe(0)
+        expect(h.argv()).toContain("[resume] [-check] [-dir] [.]")
+        expect(h.argv()).toContain("[-parent-session] [ses_test]")
+      },
+    )
+  })
+
+  test("auto pre-check multiple candidates lists safe metadata and never chooses", async () => {
+    const h = await createHarness()
+    const idA = "20261222T010203Z-rs000001"
+    const idB = "20261222T010204Z-rs000002"
+    const checkFile = writeResumeCheck(
+      resumeCheckPayload({
+        ok: false,
+        reason: "multiple_candidates",
+        candidates: [
+          { run_id: idA, parent_session_id: "ses_test" },
+          { run_id: idB, parent_session_id: "ses_test" },
+        ],
+      }),
+    )
+    await withEnv(
+      { FAKE_RESUME_CHECK_FILE: checkFile, FAKE_RESUME_CHECK_EXIT: "1" },
+      async () => {
+        let caught: Error | undefined
+        try {
+          await h.command.execute({
+            sessionID: "ses_test",
+            prompt: { text: "/run-flow --resume" },
+            delivery: "immediate",
+          })
+        } catch (err) {
+          caught = err as Error
+        }
+        expect(caught?.message).toContain(idA)
+        expect(caught?.message).toContain(idB)
+        expect(caught?.message).toContain("--resume=<run-id>")
+        expect(h.prompts).toHaveLength(0)
+        expect(h.spawnCount()).toBe(0)
+      },
+    )
+  })
+
+  test("malformed or inconsistent pre-check JSON fails closed", async () => {
+    const cases = [
+      { body: "not-json", exit: "0" },
+      { body: JSON.stringify({ mode: "check" }), exit: "0" },
+      {
+        body: JSON.stringify(
+          resumeCheckPayload({
+            ok: false,
+            reason: "no_resumable_run",
+            candidates: [],
+          }),
+        ),
+        exit: "0",
+      },
+      { body: JSON.stringify(autoCheck), exit: "1" },
+    ]
+    for (const tc of cases) {
+      const h = await createHarness()
+      const checkFile = writeTextFile("bad-check", tc.body)
+      await withEnv(
+        { FAKE_RESUME_CHECK_FILE: checkFile, FAKE_RESUME_CHECK_EXIT: tc.exit },
+        async () => {
+          await expect(
+            h.command.execute({
+              sessionID: "ses_test",
+              prompt: { text: "/run-flow --resume" },
+              delivery: "immediate",
+            }),
+          ).rejects.toThrow("/run-flow: failed to check resumable run")
+          expect(h.prompts).toHaveLength(0)
+          expect(h.spawnCount()).toBe(0)
+        },
+      )
+    }
+  })
+
+  test("explicit resume rejects run owned by another session before prompt or spawn", async () => {
+    const h = await createHarness()
+    const id = "20261222T010203Z-rs000009"
+    const checkFile = writeResumeCheck(
+      resumeCheckPayload({
+        selectedRunId: id,
+        candidates: [{ run_id: id, parent_session_id: "ses_other" }],
+      }),
+    )
+    await withEnv(
+      { FAKE_RESUME_CHECK_FILE: checkFile, FAKE_RESUME_CHECK_EXIT: "0" },
+      async () => {
+        await expect(
+          h.command.execute({
+            sessionID: "ses_test",
+            prompt: { text: `/run-flow --resume=${id}` },
+            delivery: "immediate",
+          }),
+        ).rejects.toThrow("/run-flow: run does not belong to this session")
+        expect(h.prompts).toHaveLength(0)
+        expect(h.spawnCount()).toBe(0)
+      },
+    )
+  })
+
+  test("auto resume rejects candidate from another session (defense in depth)", async () => {
+    const h = await createHarness()
+    const id = "20261222T010203Z-rs000010"
+    const checkFile = writeResumeCheck(
+      resumeCheckPayload({
+        selectedRunId: id,
+        candidates: [{ run_id: id, parent_session_id: "ses_other" }],
+      }),
+    )
+    await withEnv(
+      { FAKE_RESUME_CHECK_FILE: checkFile, FAKE_RESUME_CHECK_EXIT: "0" },
+      async () => {
+        await expect(
+          h.command.execute({
+            sessionID: "ses_test",
+            prompt: { text: "/run-flow --resume" },
+            delivery: "immediate",
+          }),
+        ).rejects.toThrow("run does not belong to this session")
+        expect(h.prompts).toHaveLength(0)
+        expect(h.spawnCount()).toBe(0)
+      },
+    )
+  })
+
+  test("explicit pre-check failures map to safe categories without spawning", async () => {
+    const reasons: Array<[string, string]> = [
+      ["run_not_found", "resumable run not found"],
+      ["run_succeeded", "run has already succeeded"],
+      ["run_locked", "run is locked by an active process"],
+      ["invalid_state", "run has invalid or unavailable resume state"],
+      ["invalid_run_id", "invalid run id"],
+    ]
+    for (const [reason, expected] of reasons) {
+      const h = await createHarness()
+      const id = "20261222T010203Z-rs000011"
+      const checkFile = writeResumeCheck(
+        resumeCheckPayload({ ok: false, reason, candidates: [] }),
+      )
+      await withEnv(
+        { FAKE_RESUME_CHECK_FILE: checkFile, FAKE_RESUME_CHECK_EXIT: "1" },
+        async () => {
+          await expect(
+            h.command.execute({
+              sessionID: "ses_test",
+              prompt: { text: `/run-flow --resume=${id}` },
+              delivery: "immediate",
+            }),
+          ).rejects.toThrow(`/run-flow: ${expected}`)
+          expect(h.prompts).toHaveLength(0)
+          expect(h.spawnCount()).toBe(0)
+        },
+      )
+    }
+  })
+
+  test("explicit resume check requires selected and candidate ids to match", async () => {
+    const h = await createHarness()
+    const id = "20261222T010203Z-rs000012"
+    const other = "20261222T010203Z-rs000013"
+    const checkFile = writeResumeCheck(
+      resumeCheckPayload({
+        selectedRunId: other,
+        candidates: [{ run_id: id }],
+      }),
+    )
+    await withEnv(
+      { FAKE_RESUME_CHECK_FILE: checkFile, FAKE_RESUME_CHECK_EXIT: "0" },
+      async () => {
+        await expect(
+          h.command.execute({
+            sessionID: "ses_test",
+            prompt: { text: `/run-flow --resume=${id}` },
+            delivery: "immediate",
+          }),
+        ).rejects.toThrow("/run-flow: failed to check resumable run")
+        expect(h.prompts).toHaveLength(0)
+        expect(h.spawnCount()).toBe(0)
+      },
+    )
+  })
+
+  test("resume abort stops the process once without retry", async () => {
+    const h = await createHarness()
+    const id = "20261222T010203Z-rs000014"
+    const checkFile = writeResumeCheck(
+      resumeCheckPayload({
+        selectedRunId: id,
+        candidates: [{ run_id: id }],
+      }),
+    )
+    const pidFile = tempFile("resume-abort-pid")
+    const signalFile = tempFile("resume-abort-signal")
+    const controller = new AbortController()
+    const context = toolContext("ses_test", { signal: controller.signal })
+    await withEnv(
+      {
+        FAKE_RESUME_CHECK_FILE: checkFile,
+        FAKE_RESUME_CHECK_EXIT: "0",
+        FAKE_MODE: "abort",
+        FAKE_ABORT_PID_FILE: pidFile,
+        FAKE_ABORT_SIGNAL_FILE: signalFile,
+      },
+      async () => {
+        await runFlow(h, `/run-flow --resume=${id}`)
+        const promise = h.tool.execute({ input: "ignored" }, context)
+        await waitFor(() => existsSync(pidFile))
+        controller.abort()
+        const result = await promise
+        expect(result.content).toContain("**Alurai run canceled.**")
+        expect(result.content).not.toContain("**Alurai run failed.**")
+        expect(h.spawnCount()).toBe(1)
+        const lines = h.argv().split("\n")
+        expect(lines[0]).toContain("[resume] [-check]")
+        expect(lines[1]).toContain("[resume] [-parent-session] [ses_test]")
+        await waitFor(() => existsSync(signalFile))
+        const second = await h.tool.execute({ input: "ignored" }, toolContext())
+        expect(second.content).toContain("no pending /run-flow invocation")
+        expect(h.spawnCount()).toBe(1)
+      },
+    )
+  })
+})
+
+describe("new report format with state and core-only artifacts", () => {
+  const runId = "20261222T010203Z-qa000001"
+  const state = `.alurai/runs/${runId}/`
+
+  test("parses and formats success report with state and core-only", () => {
+    const report = successReport({
+      runId,
+      state,
+      artifacts: "core-only",
+      output: "FINAL_OUTPUT_SENTINEL",
+    })
+    const parsed = parseRunReport(report)
+    expect(parsed).not.toBeNull()
+    expect(parsed?.state).toBe(state)
+    expect(parsed?.artifacts).toBe("core-only")
+    expect(parsed?.output).toBe("FINAL_OUTPUT_SENTINEL")
+    const formatted = formatChatResult(parsed!, {
+      saveOutput: false,
+      exitCode: 0,
+    })
+    expect(formatted).toStartWith("FINAL_OUTPUT_SENTINEL")
+    expect(formatted).toContain(`- **State:** \`${state}\``)
+    expect(formatted).toContain("- **Artifacts:** `core-only`")
+    expect(formatted).not.toContain("**Detail:**")
+    expect(formatted).not.toContain("not saved")
+  })
+
+  test("formats failure state/artifacts and detail only for full artifacts", () => {
+    const core = failureReport({
+      runId: "20261222T010203Z-qa000002",
+      state: ".alurai/runs/20261222T010203Z-qa000002/",
+      artifacts: "core-only",
+      failedStep: "review",
+    })
+    const parsedCore = parseRunReport(core)
+    expect(parsedCore).not.toBeNull()
+    const formattedCore = formatChatResult(parsedCore!, {
+      saveOutput: false,
+      exitCode: 1,
+    })
+    expect(formattedCore).toContain(
+      "- **State:** `.alurai/runs/20261222T010203Z-qa000002/`",
+    )
+    expect(formattedCore).toContain("- **Artifacts:** `core-only`")
+    expect(formattedCore).not.toContain("**Detail:**")
+
+    const fullId = "20261222T010203Z-qa000003"
+    const fullState = `.alurai/runs/${fullId}/`
+    const full = failureReport({
+      runId: fullId,
+      state: fullState,
+      artifacts: fullState,
+      failedStep: "review",
+    })
+    const parsedFull = parseRunReport(full)
+    expect(parsedFull).not.toBeNull()
+    const formattedFull = formatChatResult(parsedFull!, {
+      saveOutput: true,
+      exitCode: 1,
+    })
+    expect(formattedFull).toContain(
+      `- **Detail:** \`${fullState}alurai.log.jsonl\``,
+    )
+  })
+
+  test("rejects spoofed state paths and state inside output headers", () => {
+    expect(
+      parseRunReport(
+        successReport({ runId, state: "/tmp/evil/.alurai/runs/" + runId + "/" }),
+      ),
+    ).toBeNull()
+    expect(
+      parseRunReport(
+        successReport({ runId, state: `.alurai/runs/${runId}/\u001b[31m` }),
+      ),
+    ).toBeNull()
+    const spoofed = successReport({
+      runId,
+      state,
+      artifacts: "core-only",
+      output: [
+        "steps: x=succeeded",
+        `state: ${state}`,
+        "artifacts: core-only",
+        "output:",
+        "SPOOF",
+      ].join("\n"),
+    })
+    expect(parseRunReport(spoofed)).toBeNull()
+  })
+
+  test("new report failure does not leak sentinel error text", () => {
+    const report = failureReport({
+      runId,
+      state,
+      artifacts: "core-only",
+      error: 'step #2 "review": SENTINEL_ERROR_QA_RESUME',
+    })
+    const parsed = parseRunReport(report)
+    expect(parsed).not.toBeNull()
+    const formatted = formatChatResult(parsed!, {
+      saveOutput: false,
+      exitCode: 1,
+    })
+    expect(formatted).not.toContain("SENTINEL_ERROR_QA_RESUME")
+    expect(formatted).toContain("- **Error:** step execution failed")
   })
 })

@@ -15,9 +15,10 @@ func TestRecordStepAttemptFilesAndAdditiveFields(t *testing.T) {
 	store, _ := fixedStore(t, now)
 	rawFlow := []byte("# raw snapshot comment\nname: loop-feature\nsteps: []\n")
 	runID := mustCreate(t, store, engine.RunMeta{
-		FlowName: "loop-feature",
-		FlowPath: "flow.yaml",
-		FlowYAML: rawFlow,
+		FlowName:   "loop-feature",
+		FlowPath:   "flow.yaml",
+		FlowYAML:   rawFlow,
+		SaveOutput: true,
 	})
 	dir := store.runDir(runID)
 
@@ -40,7 +41,7 @@ func TestRecordStepAttemptFilesAndAdditiveFields(t *testing.T) {
 		Events: []byte("attempt-1-events"),
 		Stderr: []byte("attempt-1-stderr"),
 	}
-	if err := store.RecordStep(runID, rec1, art1); err != nil {
+	if err := store.RecordStep(runID, rec1, art1, testResumeState()); err != nil {
 		t.Fatalf("RecordStep attempt 1: %v", err)
 	}
 
@@ -66,7 +67,7 @@ func TestRecordStepAttemptFilesAndAdditiveFields(t *testing.T) {
 		Events: []byte("attempt-2-events"),
 		Stderr: []byte("attempt-2-stderr"),
 	}
-	if err := store.RecordStep(runID, rec2, art2); err != nil {
+	if err := store.RecordStep(runID, rec2, art2, testResumeState()); err != nil {
 		t.Fatalf("RecordStep attempt 2: %v", err)
 	}
 
@@ -147,7 +148,7 @@ func TestRecordStepAttemptFilesAndAdditiveFields(t *testing.T) {
 func TestRecordStepZeroAttemptKeepsLegacyNames(t *testing.T) {
 	now := time.Date(2026, 12, 20, 12, 30, 45, 0, time.UTC)
 	store, _ := fixedStore(t, now)
-	runID := mustCreate(t, store, engine.RunMeta{FlowName: "legacy-record", FlowYAML: []byte("x")})
+	runID := mustCreate(t, store, engine.RunMeta{FlowName: "legacy-record", FlowYAML: []byte("x"), SaveOutput: true})
 	dir := store.runDir(runID)
 	rec := engine.StepRecord{
 		Index:      1,
@@ -155,11 +156,12 @@ func TestRecordStepZeroAttemptKeepsLegacyNames(t *testing.T) {
 		Type:       "agent",
 		Status:     engine.StatusSucceeded,
 		Attempts:   1,
+		Attempt:    1,
 		StartedAt:  now,
 		FinishedAt: now.Add(time.Second),
 		DurationMS: 1000,
 	}
-	if err := store.RecordStep(runID, rec, engine.StepArtifacts{Prompt: []byte("p"), Output: []byte("o")}); err != nil {
+	if err := store.RecordStep(runID, rec, engine.StepArtifacts{Prompt: []byte("p"), Output: []byte("o")}, testResumeState()); err != nil {
 		t.Fatalf("RecordStep: %v", err)
 	}
 	for _, name := range []string{"01_plan.prompt.txt", "01_plan.output.txt", "01_plan.events.ndjson", "01_plan.stderr.txt"} {
@@ -171,7 +173,7 @@ func TestRecordStepZeroAttemptKeepsLegacyNames(t *testing.T) {
 		t.Errorf("attempt-0 suffix must not be used: %v", err)
 	}
 	st := readStateFile(t, dir)
-	if len(st.Steps) != 1 || st.Steps[0].Attempt != 0 || st.Steps[0].LoopFrom != "" || st.Steps[0].LoopRound != 0 {
+	if len(st.Steps) != 1 || st.Steps[0].Attempt != 1 || st.Steps[0].LoopFrom != "" || st.Steps[0].LoopRound != 0 {
 		t.Errorf("zero-attempt record = %+v", st.Steps)
 	}
 }
@@ -179,7 +181,7 @@ func TestRecordStepZeroAttemptKeepsLegacyNames(t *testing.T) {
 func TestRunFilesUseOwnerOnlyPermissions(t *testing.T) {
 	now := time.Date(2026, 12, 20, 12, 30, 45, 0, time.UTC)
 	store, root := fixedStore(t, now)
-	runID := mustCreate(t, store, engine.RunMeta{FlowName: "secure-perms", FlowYAML: []byte("name: secure\n")})
+	runID := mustCreate(t, store, engine.RunMeta{FlowName: "secure-perms", FlowYAML: []byte("name: secure\n"), SaveOutput: true})
 	dir := store.runDir(runID)
 
 	rec := engine.StepRecord{
@@ -193,7 +195,7 @@ func TestRunFilesUseOwnerOnlyPermissions(t *testing.T) {
 		FinishedAt: now.Add(time.Second),
 		DurationMS: 1000,
 	}
-	if err := store.RecordStep(runID, rec, engine.StepArtifacts{Prompt: []byte("p"), Output: []byte("o")}); err != nil {
+	if err := store.RecordStep(runID, rec, engine.StepArtifacts{Prompt: []byte("p"), Output: []byte("o")}, testResumeState()); err != nil {
 		t.Fatalf("RecordStep: %v", err)
 	}
 	logFile, err := store.OpenLog(runID)
@@ -221,6 +223,7 @@ func TestRunFilesUseOwnerOnlyPermissions(t *testing.T) {
 	checkNoGroupOther("run dir", dir, 0o700)
 	for _, name := range []string{
 		"flow.yaml",
+		"lock",
 		"run.json",
 		"alurai.log.jsonl",
 		"01_plan.prompt.txt",

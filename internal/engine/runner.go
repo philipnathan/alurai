@@ -15,7 +15,7 @@ import (
 
 // Runner executes a flow step by step deterministically with per-step
 // timeouts, bounded failure handling (retry and on_failure goto), artifacts,
-// and operational logging.
+// resume state, and operational logging.
 type Runner struct {
 	harness   Harness
 	store     RunStore
@@ -54,17 +54,9 @@ func NewRunner(harness Harness, store RunStore, executors map[string]StepExecuto
 	return &Runner{harness: harness, store: store, executors: registry}, nil
 }
 
-// Run executes all steps of the flow in order.
-//
-// Flow validation happens before CreateRun. Each step attempt runs with its own
-// timeout. Failures are handled by the effective on_failure policy: bounded
-// retries first, then abort (default) or a bounded goto to another step.
-// Successful steps evaluate their route rules in declaration order and may
-// jump back to an earlier step. Every attempt (successful or failed) is
-// recorded via RecordStep with its artifacts.
+// Run executes all steps of the flow in order from a new run's initial cursor.
 func (r *Runner) Run(ctx context.Context, f *flow.Flow, opts RunOptions) (RunResult, error) {
 	var result RunResult
-
 	if f == nil {
 		return result, errors.New("flow is nil")
 	}
@@ -76,29 +68,33 @@ func (r *Runner) Run(ctx context.Context, f *flow.Flow, opts RunOptions) (RunRes
 	}
 	result.FlowName = f.Name
 
-	runID, err := r.store.CreateRun(RunMeta{
-		FlowName: f.Name,
-		FlowPath: opts.FlowPath,
-		FlowYAML: f.Raw,
-		Input:    opts.Input,
-	})
+	state := InitialResumeState(f)
+	meta := RunMeta{
+		FlowName:        f.Name,
+		FlowPath:        opts.FlowPath,
+		FlowYAML:        f.Raw,
+		Input:           opts.Input,
+		Timeout:         opts.Timeout,
+		ParentSessionID: opts.ParentSessionID,
+		SaveOutput:      opts.SaveOutput,
+	}
+	runID, err := r.store.CreateRun(meta, state)
 	if err != nil {
 		return result, fmt.Errorf("failed to create run: %w", err)
 	}
 	result.RunID = runID
+	defer func() { _ = r.store.ReleaseRun(runID) }()
 
 	logFile, err := r.store.OpenLog(runID)
 	if err != nil {
 		openErr := fmt.Errorf("failed to open log file for run %q: %w", runID, err)
 		result.Status = StatusFailed
-		if ferr := r.store.FinishRun(runID, StatusFailed, openErr.Error()); ferr != nil {
+		if ferr := r.store.FinishRun(runID, StatusFailed, openErr.Error(), state); ferr != nil {
 			return result, fmt.Errorf("%w; failed to update run.json: %w", openErr, ferr)
 		}
 		return result, openErr
 	}
 	defer func() {
-		// The log is append-only; a close error cannot change the already
-		// computed run result, so it is deliberately discarded.
 		_ = logFile.Close()
 	}()
 
@@ -109,6 +105,7 @@ func (r *Runner) Run(ctx context.Context, f *flow.Flow, opts RunOptions) (RunRes
 	ctx = logging.WithLogger(ctx, logger)
 	runLog := logger.With(slog.String("component", "engine"))
 	runStarted := time.Now()
+	result.SaveOutput = opts.SaveOutput
 
 	runLog.Info("run started",
 		slog.String("dir", opts.Dir),
@@ -126,51 +123,142 @@ func (r *Runner) Run(ctx context.Context, f *flow.Flow, opts RunOptions) (RunRes
 		slog.String("log_level", opts.LogLevel.String()),
 	)
 
-	stepOutputs := make(map[string]flow.StepOutput, len(f.Steps))
-	var lastOutput string
-
-	stepIndexByID := make(map[string]int, len(f.Steps))
-	routeCounters := make([][]int, len(f.Steps))
-	failureCounters := make([]int, len(f.Steps))
-	for i := range f.Steps {
-		stepIndexByID[f.Steps[i].ID] = i
-		routeCounters[i] = make([]int, len(f.Steps[i].Routes()))
+	a := &activeRun{
+		r:             r,
+		f:             f,
+		runID:         runID,
+		dir:           opts.Dir,
+		input:         opts.Input,
+		timeout:       opts.Timeout,
+		onStepStart:   opts.OnStepStart,
+		runLog:        runLog,
+		state:         state,
+		outputs:       map[string]flow.StepOutput{},
+		stepIndexByID: buildStepIndex(f),
+		lastOutput:    "",
+		startedAt:     runStarted,
+		result: RunResult{
+			RunID:      runID,
+			FlowName:   f.Name,
+			Status:     StatusRunning,
+			SaveOutput: opts.SaveOutput,
+		},
 	}
-	attempts := make(map[string]int, len(f.Steps))
-	loop := flow.LoopContext{From: "", Round: 0, Outcome: flow.JSONObject{}}
-	failureCtx := flow.FailureContext{}
+	return a.execute(ctx)
+}
 
-	finishFailed := func(stepID string, runErr error, log *slog.Logger) (RunResult, error) {
-		result.Status = StatusFailed
-		result.FailedStep = stepID
-		if ferr := r.store.FinishRun(runID, StatusFailed, runErr.Error()); ferr != nil {
-			finishErr := fmt.Errorf("failed to update run.json: %w", ferr)
-			log.Error("run finish failed", slog.String("error", ErrorForLog(finishErr)))
-			runErr = fmt.Errorf("%w; %w", runErr, finishErr)
-		}
-		runLog.Info("run finished",
+type activeRun struct {
+	r             *Runner
+	f             *flow.Flow
+	runID         string
+	dir           string
+	input         string
+	timeout       time.Duration
+	onStepStart   func(index, total int, stepID string)
+	runLog        *slog.Logger
+	state         ResumeState
+	outputs       map[string]flow.StepOutput
+	stepIndexByID map[string]int
+	lastOutput    string
+	startedAt     time.Time
+	result        RunResult
+}
+
+func (a *activeRun) finishFailed(stepID string, runErr error) (RunResult, error) {
+	a.result.Status = StatusFailed
+	a.result.FailedStep = stepID
+	if ferr := a.r.store.FinishRun(a.runID, StatusFailed, runErr.Error(), a.state); ferr != nil {
+		finishErr := fmt.Errorf("failed to update run.json: %w", ferr)
+		a.runLog.Error("run finish failed", slog.String("error", ErrorForLog(finishErr)))
+		runErr = fmt.Errorf("%w; %w", runErr, finishErr)
+	}
+	a.runLog.Info("run finished",
+		slog.String("status", string(StatusFailed)),
+		slog.Int64("duration_ms", time.Since(a.startedAt).Milliseconds()),
+		slog.Int("steps_total", len(a.f.Steps)),
+		slog.Int("steps_recorded", len(a.result.Steps)),
+		slog.String("failed_step", stepID),
+	)
+	return a.result, runErr
+}
+
+func (a *activeRun) finishSucceeded() (RunResult, error) {
+	if ferr := a.r.store.FinishRun(a.runID, StatusSucceeded, "", a.state); ferr != nil {
+		finishErr := fmt.Errorf("failed to update run.json: %w", ferr)
+		runErr := fmt.Errorf("run %q completed but %w", a.runID, finishErr)
+		a.runLog.Error("run finish failed", slog.String("error", ErrorForLog(runErr)))
+		a.result.Status = StatusFailed
+		a.runLog.Info("run finished",
 			slog.String("status", string(StatusFailed)),
-			slog.Int64("duration_ms", time.Since(runStarted).Milliseconds()),
-			slog.Int("steps_total", len(f.Steps)),
-			slog.Int("steps_recorded", len(result.Steps)),
-			slog.String("failed_step", stepID),
+			slog.Int64("duration_ms", time.Since(a.startedAt).Milliseconds()),
+			slog.Int("steps_total", len(a.f.Steps)),
+			slog.Int("steps_recorded", len(a.result.Steps)),
 		)
-		return result, runErr
+		return a.result, runErr
 	}
+	a.result.Status = StatusSucceeded
+	a.result.Output = a.lastOutput
+	a.runLog.Info("run finished",
+		slog.String("status", string(StatusSucceeded)),
+		slog.Int64("duration_ms", time.Since(a.startedAt).Milliseconds()),
+		slog.Int("steps_total", len(a.f.Steps)),
+		slog.Int("output_bytes", len(a.lastOutput)),
+	)
+	return a.result, nil
+}
 
-	for i := 0; i < len(f.Steps); {
-		policy := f.EffectiveOnFailure(i)
+func (a *activeRun) execute(ctx context.Context) (RunResult, error) {
+	for {
+		next := a.state.Next
+		switch next.Kind {
+		case "complete":
+			return a.finishSucceeded()
+		case "route_limit":
+			idx, ok := a.stepIndexByID[next.StepID]
+			if !ok {
+				return a.finishFailed("", fmt.Errorf("invalid resume state: unknown step %q", next.StepID))
+			}
+			routeErr := &stepError{
+				index: idx + 1,
+				id:    next.StepID,
+				err:   fmt.Errorf("route to %q exceeded max_rounds (%d)", next.GotoID, next.MaxRounds),
+			}
+			a.runLog.Error("route limit exceeded", slog.String("error", ErrorForLog(routeErr)))
+			return a.finishFailed(next.StepID, routeErr)
+		case "failure_limit":
+			idx, ok := a.stepIndexByID[next.StepID]
+			if !ok {
+				return a.finishFailed("", fmt.Errorf("invalid resume state: unknown step %q", next.StepID))
+			}
+			limitErr := &stepError{
+				index: idx + 1,
+				id:    next.StepID,
+				err:   fmt.Errorf("on_failure goto %q exceeded max_rounds (%d)", next.GotoID, next.MaxRounds),
+			}
+			a.runLog.Error("step failed", slog.String("error", ErrorForLog(limitErr)))
+			return a.finishFailed(next.StepID, limitErr)
+		case "step":
+		default:
+			return a.finishFailed("", fmt.Errorf("invalid resume state: unknown next action %q", next.Kind))
+		}
+
+		i, ok := a.stepIndexByID[next.StepID]
+		if !ok {
+			return a.finishFailed("", fmt.Errorf("invalid resume state: unknown step %q", next.StepID))
+		}
+		policy := a.f.EffectiveOnFailure(i)
 		retryAttempt := 1
 
 		for {
-			step := f.Steps[i]
+			step := a.f.Steps[i]
 			idx := i + 1
-			attempts[step.ID]++
-			attempt := attempts[step.ID]
-			loopAtStart := cloneLoopContext(loop)
-			failureAtStart := failureCtx
+			prevState := cloneResumeState(a.state)
+			a.state.Attempts[step.ID] = prevState.Attempts[step.ID] + 1
+			attempt := a.state.Attempts[step.ID]
+			loopAtStart := cloneLoopContext(a.state.Loop)
+			failureAtStart := a.state.Failure
 
-			stepLog := runLog.With(
+			stepLog := a.runLog.With(
 				slog.String("step_id", step.ID),
 				slog.Int("step_index", idx),
 				slog.Int("attempt", attempt),
@@ -185,38 +273,38 @@ func (r *Runner) Run(ctx context.Context, f *flow.Flow, opts RunOptions) (RunRes
 			)
 
 			stepLog.Info("step started")
-			if opts.OnStepStart != nil {
-				opts.OnStepStart(idx, len(f.Steps), step.ID)
+			if a.onStepStart != nil {
+				a.onStepStart(idx, len(a.f.Steps), step.ID)
 			}
 
 			stepStarted := time.Now()
 			env := &StepEnv{
-				Dir:     opts.Dir,
-				Input:   opts.Input,
-				Steps:   stepOutputs,
+				Dir:     a.dir,
+				Input:   a.input,
+				Steps:   a.outputs,
 				Loop:    loopAtStart,
 				Failure: failureAtStart,
-				Harness: r.harness,
+				Harness: a.r.harness,
 			}
 
 			var res StepResult
 			var execErr error
-			if exec, ok := r.executors[step.Type]; !ok {
+			if exec, ok := a.r.executors[step.Type]; !ok {
 				execErr = fmt.Errorf("%w: %q", ErrUnsupportedStepType, step.Type)
 			} else {
 				var (
 					stepCtx context.Context
 					cancel  context.CancelFunc
 				)
-				if opts.Timeout > 0 {
-					stepCtx, cancel = context.WithTimeout(ctx, opts.Timeout)
+				if a.timeout > 0 {
+					stepCtx, cancel = context.WithTimeout(ctx, a.timeout)
 				} else {
 					stepCtx, cancel = context.WithCancel(ctx)
 				}
 				res, execErr = exec.Execute(stepCtx, env, step)
 				stepCtxErr := stepCtx.Err()
 				cancel()
-				execErr = normalizeStepError(ctx, stepCtxErr, execErr, opts.Timeout)
+				execErr = normalizeStepError(ctx, stepCtxErr, execErr, a.timeout)
 			}
 			var validatedJSON flow.JSONObject
 			if execErr == nil {
@@ -268,19 +356,74 @@ func (r *Runner) Run(ctx context.Context, f *flow.Flow, opts RunOptions) (RunRes
 				Stderr: res.Stderr,
 			}
 
-			recErr := r.store.RecordStep(runID, rec, art)
-			recordFailed := recErr != nil
-			if recErr != nil {
-				recErr = fmt.Errorf("failed to record artifacts for step #%d %q: %w", idx, step.ID, recErr)
-				if execErr == nil {
-					execErr = recErr
-					rec.Status = StatusFailed
-					rec.Error = recErr.Error()
-				} else {
-					execErr = fmt.Errorf("%w; %w", execErr, recErr)
+			if execErr == nil {
+				// Successful attempt: update outputs and compute route transition.
+				a.outputs[step.ID] = flow.StepOutput{Output: res.Output, JSON: validatedJSON}
+				a.state.LastOutputStep = step.ID
+				_, outputFile, _, _ := ArtifactFilesForAttempt(idx, step.ID, attempt)
+				sha, size := hashOutput(art.Output)
+				ref := OutputRef{Attempt: attempt, File: outputFile, SHA256: sha, Size: size}
+				if step.OutputSchema() != nil {
+					ref.JSON = cloneJSONObject(validatedJSON)
 				}
-			} else {
-				promptFile, outputFile, rawFile, stderrFile := ArtifactFilesForAttempt(idx, step.ID, attempt)
+				a.state.StepOutputs[step.ID] = ref
+
+				routes := step.Routes()
+				matchedRoute := -1
+				for ri := range routes {
+					if routes[ri].Matches(validatedJSON) {
+						matchedRoute = ri
+						break
+					}
+				}
+				var transitionErr error
+				var routeLog *slog.Logger
+				if matchedRoute >= 0 {
+					route := routes[matchedRoute]
+					counters := a.state.RouteCounters[step.ID]
+					if len(counters) != len(routes) {
+						counters = make([]int, len(routes))
+					}
+					count := counters[matchedRoute]
+					routeLog = stepLog.With(
+						slog.Int("route_index", matchedRoute+1),
+						slog.String("target", route.Goto()),
+						slog.Int("max_rounds", route.MaxRounds()),
+					)
+					if count >= route.MaxRounds() {
+						routeLog = routeLog.With(slog.Int("round", count))
+						a.state.Next = NextAction{Kind: "route_limit", StepID: step.ID, GotoID: route.Goto(), MaxRounds: route.MaxRounds()}
+						transitionErr = fmt.Errorf("route to %q exceeded max_rounds (%d)", route.Goto(), route.MaxRounds())
+					} else {
+						count++
+						counters[matchedRoute] = count
+						a.state.RouteCounters[step.ID] = counters
+						a.state.Loop = flow.LoopContext{
+							From:    step.ID,
+							Round:   count,
+							Outcome: cloneJSONObject(validatedJSON),
+						}
+						a.state.Next = NextAction{Kind: "step", StepID: route.Goto()}
+					}
+				} else if i+1 < len(a.f.Steps) {
+					a.state.Next = NextAction{Kind: "step", StepID: a.f.Steps[i+1].ID}
+				} else {
+					a.state.Next = NextAction{Kind: "complete"}
+				}
+
+				recErr := a.r.store.RecordStep(a.runID, rec, art, a.state)
+				if recErr != nil {
+					wrapped := fmt.Errorf("failed to record artifacts for step #%d %q: %w", idx, step.ID, recErr)
+					rec.Status = StatusFailed
+					rec.Error = wrapped.Error()
+					a.result.Steps = append(a.result.Steps, rec)
+					a.state = prevState
+					stepErr := &stepError{index: idx, id: step.ID, err: wrapped}
+					stepLog.Error("step failed", slog.String("error", ErrorForLog(stepErr)))
+					return a.finishFailed(step.ID, stepErr)
+				}
+				a.result.Steps = append(a.result.Steps, rec)
+				promptFile, _, rawFile, stderrFile := ArtifactFilesForAttempt(idx, step.ID, attempt)
 				stepLog.Debug("step artifacts written",
 					slog.String("prompt_file", promptFile),
 					slog.String("output_file", outputFile),
@@ -296,131 +439,61 @@ func (r *Runner) Run(ctx context.Context, f *flow.Flow, opts RunOptions) (RunRes
 					slog.Int("output_bytes", len(res.Output)),
 					slog.Int("prompt_bytes", len(res.Prompt)),
 				)
+				if res.ToolErrors > 0 {
+					stepLog.Warn("tool errors detected", slog.Int("tool_errors", res.ToolErrors))
+				}
+				if transitionErr != nil {
+					routeErr := &stepError{index: idx, id: step.ID, err: transitionErr}
+					if routeLog != nil {
+						routeLog.Error("route limit exceeded", slog.String("error", ErrorForLog(routeErr)))
+					}
+					return a.finishFailed(step.ID, routeErr)
+				}
+				if matchedRoute >= 0 && routeLog != nil {
+					routeLog.Info("route selected", slog.Int("round", a.state.Loop.Round))
+				}
+				a.lastOutput = res.Output
+				break
 			}
 
-			if res.ToolErrors > 0 {
-				stepLog.Warn("tool errors detected", slog.Int("tool_errors", res.ToolErrors))
+			// Failed attempt: decide retry / cancel / on_failure transition and
+			// persist both the step record and cursor atomically.
+			canceled := ctx.Err() != nil || errors.Is(execErr, context.Canceled)
+			retry := !canceled && isRetryableStepError(execErr) && retryAttempt < policy.Retry.MaxAttempts
+			var failureTarget string
+			var failureLimitErr error
+			switch {
+			case canceled || retry:
+				a.state.Next = NextAction{Kind: "step", StepID: step.ID}
+			case policy.Action == flow.FailureActionGoto:
+				count := a.state.FailureCounters[step.ID]
+				if count < policy.MaxRounds {
+					count++
+					a.state.FailureCounters[step.ID] = count
+					a.state.Failure = flow.FailureContext{
+						Step:  step.ID,
+						Round: count,
+						Error: ErrorForLog(execErr),
+					}
+					a.state.Next = NextAction{Kind: "step", StepID: policy.GotoID}
+					failureTarget = policy.GotoID
+				} else {
+					a.state.Next = NextAction{Kind: "failure_limit", StepID: step.ID, GotoID: policy.GotoID, MaxRounds: policy.MaxRounds}
+					failureLimitErr = fmt.Errorf("on_failure goto %q exceeded max_rounds (%d)", policy.GotoID, policy.MaxRounds)
+				}
+			default:
+				a.state.Next = NextAction{Kind: "step", StepID: step.ID}
 			}
-			if errors.Is(execErr, ErrEmptyOutput) {
-				stepLog.Warn("empty agent output", slog.Int("output_bytes", len(res.Output)))
-			}
 
-			result.Steps = append(result.Steps, rec)
-
-			if execErr != nil {
-				if recordFailed {
-					stepErr := &stepError{index: idx, id: step.ID, err: execErr}
-					if errors.Is(ctx.Err(), context.Canceled) {
-						stepLog.Warn("run cancelled")
-					}
-					stepLog.Error("step failed",
-						slog.String("error", ErrorForLog(stepErr)),
-						slog.Int64("duration_ms", rec.DurationMS),
-						slog.String("session_id", rec.SessionID),
-						slog.Int("exit_code", rec.ExitCode),
-						slog.Int("tool_errors", rec.ToolErrors),
-						slog.Int("output_bytes", len(res.Output)),
-						slog.Int("prompt_bytes", len(res.Prompt)),
-					)
-					return finishFailed(step.ID, stepErr, stepLog)
+			recErr := a.r.store.RecordStep(a.runID, rec, art, a.state)
+			if recErr != nil {
+				wrapped := fmt.Errorf("failed to record artifacts for step #%d %q: %w", idx, step.ID, recErr)
+				a.result.Steps = append(a.result.Steps, rec)
+				a.state = prevState
+				stepErr := &stepError{index: idx, id: step.ID, err: fmt.Errorf("%w; %w", execErr, wrapped)}
+				if errors.Is(ctx.Err(), context.Canceled) {
+					stepLog.Warn("run cancelled")
 				}
-
-				// Parent cancellation or a context-canceled execution never
-				// retries or routes on failure.
-				if ctx.Err() != nil || errors.Is(execErr, context.Canceled) {
-					stepErr := &stepError{index: idx, id: step.ID, err: execErr}
-					if errors.Is(ctx.Err(), context.Canceled) {
-						stepLog.Warn("run cancelled")
-					}
-					stepLog.Error("step failed",
-						slog.String("error", ErrorForLog(stepErr)),
-						slog.Int64("duration_ms", rec.DurationMS),
-						slog.String("session_id", rec.SessionID),
-						slog.Int("exit_code", rec.ExitCode),
-						slog.Int("tool_errors", rec.ToolErrors),
-						slog.Int("output_bytes", len(res.Output)),
-						slog.Int("prompt_bytes", len(res.Prompt)),
-					)
-					return finishFailed(step.ID, stepErr, stepLog)
-				}
-
-				if isRetryableStepError(execErr) && retryAttempt < policy.Retry.MaxAttempts {
-					delay := flow.RetryDelay(policy.Retry, retryAttempt)
-					stepErr := &stepError{index: idx, id: step.ID, err: execErr}
-					stepLog.Warn("step failed; retrying",
-						slog.String("error", ErrorForLog(stepErr)),
-						slog.Int("next_retry_attempt", retryAttempt+1),
-						slog.Int("max_attempts", policy.Retry.MaxAttempts),
-						slog.Int64("retry_in_ms", delay.Milliseconds()),
-					)
-					if delay > 0 {
-						if werr := waitForRetry(ctx, delay); werr != nil {
-							cancelErr := &stepError{
-								index: idx,
-								id:    step.ID,
-								err:   fmt.Errorf("run canceled: %w", werr),
-							}
-							if errors.Is(ctx.Err(), context.Canceled) {
-								stepLog.Warn("run cancelled")
-							}
-							stepLog.Error("step failed",
-								slog.String("error", ErrorForLog(cancelErr)),
-								slog.Int64("duration_ms", rec.DurationMS),
-								slog.String("session_id", rec.SessionID),
-								slog.Int("exit_code", rec.ExitCode),
-								slog.Int("tool_errors", rec.ToolErrors),
-								slog.Int("output_bytes", len(res.Output)),
-								slog.Int("prompt_bytes", len(res.Prompt)),
-							)
-							return finishFailed(step.ID, cancelErr, stepLog)
-						}
-					}
-					retryAttempt++
-					continue
-				}
-
-				stepErr := &stepError{index: idx, id: step.ID, err: execErr}
-				if policy.Action == flow.FailureActionGoto {
-					count := failureCounters[i]
-					if count < policy.MaxRounds {
-						failureCounters[i] = count + 1
-						failureCtx = flow.FailureContext{
-							Step:  step.ID,
-							Round: failureCounters[i],
-							Error: ErrorForLog(execErr),
-						}
-						failLog := stepLog.With(
-							slog.String("failure_target", policy.GotoID),
-							slog.Int("failure_round", failureCounters[i]),
-							slog.Int("max_rounds", policy.MaxRounds),
-						)
-						failLog.Warn("step failed; routing on failure",
-							slog.String("error", ErrorForLog(stepErr)),
-						)
-						failLog.Info("failure route selected")
-						i = stepIndexByID[policy.GotoID]
-						break
-					}
-					limitErr := &stepError{
-						index: idx,
-						id:    step.ID,
-						err:   fmt.Errorf("on_failure goto %q exceeded max_rounds (%d)", policy.GotoID, policy.MaxRounds),
-					}
-					stepLog.Error("step failed",
-						slog.String("error", ErrorForLog(limitErr)),
-						slog.String("failure_target", policy.GotoID),
-						slog.Int("failure_round", count),
-						slog.Int("max_rounds", policy.MaxRounds),
-						slog.Int64("duration_ms", rec.DurationMS),
-						slog.String("session_id", rec.SessionID),
-						slog.Int("exit_code", rec.ExitCode),
-						slog.Int("tool_errors", rec.ToolErrors),
-						slog.Int("output_bytes", len(res.Output)),
-						slog.Int("prompt_bytes", len(res.Prompt)),
-					)
-					return finishFailed(step.ID, limitErr, stepLog)
-				}
-
 				stepLog.Error("step failed",
 					slog.String("error", ErrorForLog(stepErr)),
 					slog.Int64("duration_ms", rec.DurationMS),
@@ -430,80 +503,124 @@ func (r *Runner) Run(ctx context.Context, f *flow.Flow, opts RunOptions) (RunRes
 					slog.Int("output_bytes", len(res.Output)),
 					slog.Int("prompt_bytes", len(res.Prompt)),
 				)
-				return finishFailed(step.ID, stepErr, stepLog)
+				return a.finishFailed(step.ID, stepErr)
+			}
+			a.result.Steps = append(a.result.Steps, rec)
+			promptFile, outputFile, rawFile, stderrFile := ArtifactFilesForAttempt(idx, step.ID, attempt)
+			stepLog.Debug("step artifacts written",
+				slog.String("prompt_file", promptFile),
+				slog.String("output_file", outputFile),
+				slog.String("raw_file", rawFile),
+				slog.String("stderr_file", stderrFile),
+			)
+			stepLog.Info("step finished",
+				slog.String("status", string(rec.Status)),
+				slog.Int64("duration_ms", rec.DurationMS),
+				slog.String("session_id", rec.SessionID),
+				slog.Int("exit_code", rec.ExitCode),
+				slog.Int("tool_errors", rec.ToolErrors),
+				slog.Int("output_bytes", len(res.Output)),
+				slog.Int("prompt_bytes", len(res.Prompt)),
+			)
+			if res.ToolErrors > 0 {
+				stepLog.Warn("tool errors detected", slog.Int("tool_errors", res.ToolErrors))
+			}
+			if errors.Is(execErr, ErrEmptyOutput) {
+				stepLog.Warn("empty agent output", slog.Int("output_bytes", len(res.Output)))
 			}
 
-			stepOutputs[step.ID] = flow.StepOutput{Output: res.Output, JSON: validatedJSON}
-			lastOutput = res.Output
-
-			// Evaluate routes in declaration order; the first matching entry
-			// wins. Route evaluation happens only after a successful step with
-			// validated JSON output.
-			routes := step.Routes()
-			matchedRoute := -1
-			for ri := range routes {
-				if routes[ri].Matches(validatedJSON) {
-					matchedRoute = ri
-					break
+			if canceled {
+				stepErr := &stepError{index: idx, id: step.ID, err: execErr}
+				if errors.Is(ctx.Err(), context.Canceled) {
+					stepLog.Warn("run cancelled")
 				}
-			}
-			if matchedRoute >= 0 {
-				route := routes[matchedRoute]
-				count := routeCounters[i][matchedRoute]
-				routeLog := stepLog.With(
-					slog.Int("route_index", matchedRoute+1),
-					slog.String("target", route.Goto()),
-					slog.Int("max_rounds", route.MaxRounds()),
+				stepLog.Error("step failed",
+					slog.String("error", ErrorForLog(stepErr)),
+					slog.Int64("duration_ms", rec.DurationMS),
+					slog.String("session_id", rec.SessionID),
+					slog.Int("exit_code", rec.ExitCode),
+					slog.Int("tool_errors", rec.ToolErrors),
+					slog.Int("output_bytes", len(res.Output)),
+					slog.Int("prompt_bytes", len(res.Prompt)),
 				)
-				if count >= route.MaxRounds() {
-					routeLog = routeLog.With(slog.Int("round", count))
-					routeErr := &stepError{
-						index: idx,
-						id:    step.ID,
-						err:   fmt.Errorf("route to %q exceeded max_rounds (%d)", route.Goto(), route.MaxRounds()),
+				return a.finishFailed(step.ID, stepErr)
+			}
+			if retry {
+				delay := flow.RetryDelay(policy.Retry, retryAttempt)
+				stepErr := &stepError{index: idx, id: step.ID, err: execErr}
+				stepLog.Warn("step failed; retrying",
+					slog.String("error", ErrorForLog(stepErr)),
+					slog.Int("next_retry_attempt", retryAttempt+1),
+					slog.Int("max_attempts", policy.Retry.MaxAttempts),
+					slog.Int64("retry_in_ms", delay.Milliseconds()),
+				)
+				if delay > 0 {
+					if werr := waitForRetry(ctx, delay); werr != nil {
+						cancelErr := &stepError{
+							index: idx,
+							id:    step.ID,
+							err:   fmt.Errorf("run canceled: %w", werr),
+						}
+						if errors.Is(ctx.Err(), context.Canceled) {
+							stepLog.Warn("run cancelled")
+						}
+						stepLog.Error("step failed",
+							slog.String("error", ErrorForLog(cancelErr)),
+							slog.Int64("duration_ms", rec.DurationMS),
+							slog.String("session_id", rec.SessionID),
+							slog.Int("exit_code", rec.ExitCode),
+							slog.Int("tool_errors", rec.ToolErrors),
+							slog.Int("output_bytes", len(res.Output)),
+							slog.Int("prompt_bytes", len(res.Prompt)),
+						)
+						return a.finishFailed(step.ID, cancelErr)
 					}
-					routeLog.Error("route limit exceeded", slog.String("error", ErrorForLog(routeErr)))
-					return finishFailed(step.ID, routeErr, routeLog)
 				}
-				count++
-				routeCounters[i][matchedRoute] = count
-				loop = flow.LoopContext{
-					From:    step.ID,
-					Round:   count,
-					Outcome: cloneJSONObject(validatedJSON),
-				}
-				routeLog.Info("route selected", slog.Int("round", count))
-				i = stepIndexByID[route.Goto()]
+				retryAttempt++
+				continue
+			}
+
+			stepErr := &stepError{index: idx, id: step.ID, err: execErr}
+			if failureTarget != "" {
+				failLog := stepLog.With(
+					slog.String("failure_target", failureTarget),
+					slog.Int("failure_round", a.state.FailureCounters[step.ID]),
+					slog.Int("max_rounds", policy.MaxRounds),
+				)
+				failLog.Warn("step failed; routing on failure",
+					slog.String("error", ErrorForLog(stepErr)),
+				)
+				failLog.Info("failure route selected")
 				break
 			}
-			i++
-			break
+			if failureLimitErr != nil {
+				limitErr := &stepError{index: idx, id: step.ID, err: failureLimitErr}
+				stepLog.Error("step failed",
+					slog.String("error", ErrorForLog(limitErr)),
+					slog.String("failure_target", policy.GotoID),
+					slog.Int("failure_round", a.state.FailureCounters[step.ID]),
+					slog.Int("max_rounds", policy.MaxRounds),
+					slog.Int64("duration_ms", rec.DurationMS),
+					slog.String("session_id", rec.SessionID),
+					slog.Int("exit_code", rec.ExitCode),
+					slog.Int("tool_errors", rec.ToolErrors),
+					slog.Int("output_bytes", len(res.Output)),
+					slog.Int("prompt_bytes", len(res.Prompt)),
+				)
+				return a.finishFailed(step.ID, limitErr)
+			}
+			stepLog.Error("step failed",
+				slog.String("error", ErrorForLog(stepErr)),
+				slog.Int64("duration_ms", rec.DurationMS),
+				slog.String("session_id", rec.SessionID),
+				slog.Int("exit_code", rec.ExitCode),
+				slog.Int("tool_errors", rec.ToolErrors),
+				slog.Int("output_bytes", len(res.Output)),
+				slog.Int("prompt_bytes", len(res.Prompt)),
+			)
+			return a.finishFailed(step.ID, stepErr)
 		}
 	}
-
-	if ferr := r.store.FinishRun(runID, StatusSucceeded, ""); ferr != nil {
-		finishErr := fmt.Errorf("failed to update run.json: %w", ferr)
-		runErr := fmt.Errorf("run %q completed but %w", runID, finishErr)
-		runLog.Error("run finish failed", slog.String("error", ErrorForLog(runErr)))
-		result.Status = StatusFailed
-		runLog.Info("run finished",
-			slog.String("status", string(StatusFailed)),
-			slog.Int64("duration_ms", time.Since(runStarted).Milliseconds()),
-			slog.Int("steps_total", len(f.Steps)),
-			slog.Int("steps_recorded", len(result.Steps)),
-		)
-		return result, runErr
-	}
-
-	result.Status = StatusSucceeded
-	result.Output = lastOutput
-	runLog.Info("run finished",
-		slog.String("status", string(StatusSucceeded)),
-		slog.Int64("duration_ms", time.Since(runStarted).Milliseconds()),
-		slog.Int("steps_total", len(f.Steps)),
-		slog.Int("output_bytes", len(lastOutput)),
-	)
-	return result, nil
 }
 
 // cloneJSONObject returns a shallow copy of validated JSON fields so loop

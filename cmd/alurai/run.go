@@ -141,12 +141,7 @@ func cmdRun(args []string, stdout, stderr io.Writer) int {
 	} else {
 		adapter = opencode.New(bin)
 	}
-	var store engine.RunStore
-	if saveOutput {
-		store = filerun.New(dir)
-	} else {
-		store = filerun.NewEphemeral()
-	}
+	store := filerun.New(dir)
 	runner, err := engine.NewRunner(adapter, store, nil)
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "error: failed to set up runner: %v\n", err)
@@ -157,11 +152,13 @@ func cmdRun(args []string, stdout, stderr io.Writer) int {
 	defer stop()
 
 	opts := engine.RunOptions{
-		Dir:      dir,
-		Input:    input,
-		Timeout:  timeout,
-		LogLevel: level,
-		FlowPath: flowPath,
+		Dir:             dir,
+		Input:           input,
+		Timeout:         timeout,
+		LogLevel:        level,
+		FlowPath:        flowPath,
+		ParentSessionID: parentSession,
+		SaveOutput:      saveOutput,
 		OnStepStart: func(index, total int, stepID string) {
 			_, _ = fmt.Fprintf(stderr, "[%d/%d] %s ...\n", index, total, stepID)
 		},
@@ -177,17 +174,15 @@ func cmdRun(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 
-	artifactsDir := ""
-	if saveOutput {
-		artifactsDir = filepath.Join(dir, ".alurai", "runs", res.RunID)
-	}
-	if _, err := fmt.Fprint(stdout, formatRunReport(res, runErr, artifactsDir, saveOutput)); err != nil {
+	runDir := filepath.Join(dir, ".alurai", "runs", res.RunID)
+	if _, err := fmt.Fprint(stdout, formatRunReport(res, runErr, runDir, res.SaveOutput)); err != nil {
 		_, _ = fmt.Fprintf(stderr, "error: failed to write report: %v\n", err)
 		return 1
 	}
 	if runErr != nil || res.Status != engine.StatusSucceeded {
-		if saveOutput {
-			_, _ = fmt.Fprintf(stderr, "detail: %s\n", filepath.Join(artifactsDir, "alurai.log.jsonl"))
+		logPath := filepath.Join(runDir, "alurai.log.jsonl")
+		if info, err := os.Stat(logPath); err == nil && info.Mode().IsRegular() {
+			_, _ = fmt.Fprintf(stderr, "detail: %s\n", logPath)
 		}
 		return 1
 	}

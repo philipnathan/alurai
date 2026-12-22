@@ -82,11 +82,12 @@ filename). `-flow` cannot be combined with a positional `[flow.yaml]` argument
   and no Alurai model call, step, or run folder is created.
 - **Outside the project is allowed.** Absolute paths, paths with `..`, and
   symlinks to regular files are accepted; there is no sandbox. A selected file
-  must be a regular readable file. With `-save-output`, its bytes are copied to
-  the run snapshot `flow.yaml` and `run.json.flow_path` (and log `flow_path`)
-  records the resolved absolute path. The report still prints `flow: <name>`
-  from the YAML; give each flow file a unique `name` and use `flow_path` /
-  `flow.yaml` snapshot for audit.
+  must be a regular readable file. Its bytes are always copied to the run
+  snapshot `flow.yaml`, and `run.json.flow_path` (and log `flow_path`) records
+  the resolved absolute path. The report still prints `flow: <name>` from the
+  YAML; give each flow file a unique `name` and use `flow_path` / `flow.yaml`
+  snapshot for audit. `alurai resume` uses that saved snapshot, not later edits
+  to the project flow file.
 - `validate` has no `-dir` flag; `-flow` and a positional file argument resolve
   relative to the current working directory. To validate a project flow from
   elsewhere, pass the file path:

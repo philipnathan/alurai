@@ -11,9 +11,10 @@ steps and runs them deterministically. It has two execution modes:
 | **OpenCode chat** | `/run-flow [--flow ...] <input>` | One **native OpenCode child session** per step (`parentID` = chat session), visible in the **Subagents** panel | interactive use where you want to see the agent(s) at work |
 
 In both modes, validation, step ordering, bounded failure handling (retries
-and optional failure jumps; fail-fast by default), optional timeout, optional
-artifact/log persistence (`-save-output`), and the deterministic final report
-belong to Alurai (Go), not to the chat model.
+and optional failure jumps; fail-fast by default), optional timeout, always
+saved core run state for resuming (`alurai resume`, `/run-flow --resume`),
+optional full artifacts/logs (`-save-output`), and the deterministic final
+report belong to Alurai (Go), not to the chat model.
 
 > **Scope:** Alurai makes the **flow** deterministic, not the model. It does not
 > replace OpenCode or control how the AI reasons. Agents, models, skills, MCP
@@ -48,9 +49,14 @@ alurai validate
 alurai run -input "shopping cart feature"
 ```
 
-By default a run writes nothing under `.alurai/runs/`. Pass `-save-output` to
-save artifacts and logs; if you do, add `.alurai/runs/` to `.gitignore` because
-saved artifacts can contain your project data.
+Every run saves its core state and step outputs under `.alurai/runs/<run-id>/`
+(`run.json`, `flow.yaml` snapshot, successful step outputs, and a lock) so an
+unfinished run can continue later with `alurai resume`. Core state can contain
+your input and model output: add `.alurai/runs/` to `.gitignore` and do not
+share it. Pass `-save-output` to also save full artifacts and logs (rendered
+prompts, raw events, stderr, `alurai.log.jsonl`). See
+[Artifacts and logs](docs/06-artifacts-and-logs.md) and
+[Resuming runs](docs/03-running-terminal.md#resuming-an-unfinished-run).
 
 For a complete flow using every currently supported field and prompt variable,
 see [`examples/flow-complete.yaml`](examples/flow-complete.yaml) and
@@ -74,10 +80,12 @@ Reload OpenCode (`opencode reload` or `/reload`), then in chat in your project:
 
 `/run-flow` appears as a normal user chat message, then the assistant replies
 with a normal Markdown chat message: the last step's output is the main rendered
-content, followed by compact metadata (status, flow, run ID, steps, artifacts).
-Progress appears through the tool running state and the Subagents panel
-(`Alurai: <step-id>`); failures show a safe summary instead of raw
-report/stderr output. See [Use Alurai in OpenCode chat](docs/04-using-in-opencode.md).
+content, followed by compact metadata (status, flow, run ID, steps, state,
+artifacts). Progress appears through the tool running state and the Subagents
+panel (`Alurai: <step-id>`); failures show a safe summary instead of raw
+report/stderr output. Continue an unfinished run in chat with
+`/run-flow --resume` or `/run-flow --resume=<run-id>`. See
+[Use Alurai in OpenCode chat](docs/04-using-in-opencode.md).
 
 ## Documentation
 
@@ -85,11 +93,11 @@ report/stderr output. See [Use Alurai in OpenCode chat](docs/04-using-in-opencod
 |---|---|
 | [Install Alurai](docs/01-install.md) | Prerequisites, building the CLI, `PATH`, installing/upgrading the OpenCode plugin |
 | [Write flows](docs/02-writing-flows.md) | YAML format, step fields, prompt variables, per-step skill files (`prompt_file`), validated JSON output, bounded routes/loops, failure handling (`on_failure`), validation rules |
-| [Run flows from the terminal](docs/03-running-terminal.md) | `validate`, `run`, report examples, timeouts, cancellation |
-| [Use Alurai in OpenCode chat](docs/04-using-in-opencode.md) | `/run-flow` flags, child sessions, limitations |
+| [Run flows from the terminal](docs/03-running-terminal.md) | `validate`, `run`, `resume`, report examples, timeouts, cancellation |
+| [Use Alurai in OpenCode chat](docs/04-using-in-opencode.md) | `/run-flow` flags (`--flow`, `--resume`, `--save-output`), child sessions, limitations |
 | [Flow resolution](docs/05-flow-resolution.md) | Default and global flow locations, `-flow` rules |
-| [Artifacts and logs](docs/06-artifacts-and-logs.md) | `-save-output`, `run.json`, logs, inspection |
-| [CLI reference](docs/07-cli-reference.md) | Every flag, default, and exit code |
+| [Artifacts and logs](docs/06-artifacts-and-logs.md) | Always-saved core state, `-save-output`, `run.json`, logs, resume layout, inspection |
+| [CLI reference](docs/07-cli-reference.md) | Every flag, default, and exit code, including `resume` |
 | [Permissions and troubleshooting](docs/08-permissions-and-troubleshooting.md) | OpenCode permissions and fixes for common errors |
 | [Development and scope](docs/09-development-and-scope.md) | Build/test commands, MVP scope, roadmap |
 | [Guide index](docs/README.md) | All pages and suggested reading paths |

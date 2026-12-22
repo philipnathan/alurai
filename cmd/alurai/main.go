@@ -12,11 +12,13 @@ const usageText = `Alurai — AI flows as code for OpenCode.
 Usage:
   alurai validate [-flow string] [flow.yaml]
   alurai run [-input string] [-dir string] [-timeout duration] [-harness string] [-bin string] [-log-level string] [-parent-session string] [-save-output] [-flow string] [flow.yaml]
+  alurai resume [-dir string] [-timeout duration] [-log-level string] [-save-output] [-parent-session string] [-check] [run-id]
   alurai install-command [-dir string] [-global] [-force]
 
 Commands:
   validate         validate a flow without calling a model
   run              run a flow synchronously and print a deterministic final report
+  resume           continue an unfinished run from its last saved state
   install-command  install the OpenCode plugin that registers /run-flow
 
 Run flags:
@@ -29,6 +31,14 @@ Run flags:
   -parent-session string  OpenCode parent session ID; runs each step in a child session via opencode api (used by /run-flow)
   -save-output       save run artifacts and logs under .alurai/runs/<run-id>/ (default false)
   -flow string       select a flow file: a bare filename (e.g. bugfix.yaml) is searched in <dir>/.alurai/flows then the global alurai/flows directory; a path is resolved relative to -dir (or absolute). A selected flow never falls back to the default flow.yaml; cannot be combined with a positional [flow.yaml]
+
+Resume flags:
+  -dir string             project root; must be a directory (default ".")
+  -timeout duration       per-step timeout override for attempts after resume (negative invalid)
+  -log-level string       operational log level: debug|info|warn|error (default "info")
+  -save-output            also save full artifacts for attempts after resume (stored setting is kept/OR-enabled)
+  -parent-session string  OpenCode parent session ID for native child sessions on new attempts
+  -check                  run only the candidate selection/pre-check and print safe JSON (no state changes)
 
 Validate flags:
   -flow string       select a flow file: a bare filename is searched in .alurai/flows then the global alurai/flows directory; a path is resolved relative to cwd (or absolute). A selected flow never falls back to the default flow.yaml; cannot be combined with a positional [flow.yaml]
@@ -58,6 +68,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return cmdValidate(args[1:], stdout, stderr)
 	case "run":
 		return cmdRun(args[1:], stdout, stderr)
+	case "resume":
+		return cmdResume(args[1:], stdout, stderr)
 	case "install-command":
 		return cmdInstallCommand(args[1:], stdout, stderr)
 	default:

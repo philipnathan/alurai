@@ -13,9 +13,10 @@ import (
 	"time"
 
 	"alurai/internal/engine"
+	"alurai/internal/flow"
 )
 
-var runIDPattern = regexp.MustCompile(`^\d{8}T\d{6}Z-[0-9a-f]{8}$`)
+var runIDTestPattern = regexp.MustCompile(`^\d{8}T\d{6}Z-[0-9a-f]{8}$`)
 
 func fixedStore(t *testing.T, now time.Time) (*Store, string) {
 	t.Helper()
@@ -26,9 +27,21 @@ func fixedStore(t *testing.T, now time.Time) (*Store, string) {
 	return s, root
 }
 
+func testResumeState() engine.ResumeState {
+	return engine.ResumeState{
+		Version:         1,
+		Next:            engine.NextAction{Kind: "complete"},
+		StepOutputs:     map[string]engine.OutputRef{},
+		Loop:            flow.LoopContext{Outcome: flow.JSONObject{}},
+		RouteCounters:   map[string][]int{},
+		FailureCounters: map[string]int{},
+		Attempts:        map[string]int{},
+	}
+}
+
 func mustCreate(t *testing.T, s *Store, meta engine.RunMeta) string {
 	t.Helper()
-	id, err := s.CreateRun(meta)
+	id, err := s.CreateRun(meta, testResumeState())
 	if err != nil {
 		t.Fatalf("CreateRun: %v", err)
 	}
@@ -57,7 +70,7 @@ func TestFormatRunID(t *testing.T) {
 	if got != want {
 		t.Errorf("formatRunID = %q, want %q", got, want)
 	}
-	if !runIDPattern.MatchString(got) {
+	if !runIDTestPattern.MatchString(got) {
 		t.Errorf("formatRunID %q does not match the pattern", got)
 	}
 }
@@ -72,7 +85,7 @@ func TestCreateRun(t *testing.T) {
 		Input:    "shopping cart feature",
 	}
 
-	runID, err := store.CreateRun(meta)
+	runID, err := store.CreateRun(meta, testResumeState())
 	if err != nil {
 		t.Fatalf("CreateRun: %v", err)
 	}
@@ -143,11 +156,11 @@ func TestCreateRunUniqueIDs(t *testing.T) {
 	store := New(t.TempDir())
 	meta := engine.RunMeta{FlowName: "f", FlowYAML: []byte("x")}
 
-	id1, err := store.CreateRun(meta)
+	id1, err := store.CreateRun(meta, testResumeState())
 	if err != nil {
 		t.Fatalf("first CreateRun: %v", err)
 	}
-	id2, err := store.CreateRun(meta)
+	id2, err := store.CreateRun(meta, testResumeState())
 	if err != nil {
 		t.Fatalf("second CreateRun: %v", err)
 	}
@@ -155,7 +168,7 @@ func TestCreateRunUniqueIDs(t *testing.T) {
 		t.Fatalf("run IDs are not unique: %q", id1)
 	}
 	for _, id := range []string{id1, id2} {
-		if !runIDPattern.MatchString(id) {
+		if !runIDTestPattern.MatchString(id) {
 			t.Errorf("invalid run ID format: %q", id)
 		}
 		if info, err := os.Stat(store.runDir(id)); err != nil || !info.IsDir() {
@@ -181,7 +194,7 @@ func TestCreateRunRetriesWhenFolderExists(t *testing.T) {
 
 	// Every attempt produces the same id and collides.
 	store.rand = bytes.NewReader(make([]byte, 4*maxRunIDAttempts))
-	if _, err := store.CreateRun(engine.RunMeta{FlowName: "f"}); err == nil {
+	if _, err := store.CreateRun(engine.RunMeta{FlowName: "f"}, testResumeState()); err == nil {
 		t.Fatal("CreateRun must fail after all attempts collide")
 	} else if !strings.Contains(err.Error(), "attempts") {
 		t.Errorf("error does not mention attempts: %v", err)
@@ -192,7 +205,7 @@ func TestCreateRunRetriesWhenFolderExists(t *testing.T) {
 
 	// First attempt collides; second attempt gets a unique id.
 	store.rand = bytes.NewReader([]byte{0, 0, 0, 0, 1, 2, 3, 4})
-	id, err := store.CreateRun(engine.RunMeta{FlowName: "f"})
+	id, err := store.CreateRun(engine.RunMeta{FlowName: "f"}, testResumeState())
 	if err != nil {
 		t.Fatalf("CreateRun retry: %v", err)
 	}
@@ -206,7 +219,7 @@ func TestCreateRunRetriesWhenFolderExists(t *testing.T) {
 
 func TestOpenLog(t *testing.T) {
 	store := New(t.TempDir())
-	runID := mustCreate(t, store, engine.RunMeta{FlowName: "f", FlowYAML: []byte("x")})
+	runID := mustCreate(t, store, engine.RunMeta{FlowName: "f", FlowYAML: []byte("x"), SaveOutput: true})
 	logPath := filepath.Join(store.runDir(runID), "alurai.log.jsonl")
 
 	w, err := store.OpenLog(runID)
@@ -255,7 +268,7 @@ func TestOpenLog(t *testing.T) {
 func TestRecordStepWritesArtifactsAndState(t *testing.T) {
 	now := time.Date(2026, 12, 20, 12, 30, 45, 0, time.UTC)
 	store, _ := fixedStore(t, now)
-	runID := mustCreate(t, store, engine.RunMeta{FlowName: "feature", FlowYAML: []byte("x")})
+	runID := mustCreate(t, store, engine.RunMeta{FlowName: "feature", FlowYAML: []byte("x"), SaveOutput: true})
 	dir := store.runDir(runID)
 
 	rec1 := engine.StepRecord{
@@ -264,6 +277,7 @@ func TestRecordStepWritesArtifactsAndState(t *testing.T) {
 		Type:       "agent",
 		Status:     engine.StatusSucceeded,
 		Attempts:   1,
+		Attempt:    1,
 		Agent:      "build",
 		Model:      "opencode-go/deepseek-v4.1-flash",
 		SessionID:  "ses_abc",
@@ -280,7 +294,7 @@ func TestRecordStepWritesArtifactsAndState(t *testing.T) {
 		Events: []byte(`{"type":"text"}` + "\n"),
 		Stderr: []byte("plan stderr"),
 	}
-	if err := store.RecordStep(runID, rec1, art1); err != nil {
+	if err := store.RecordStep(runID, rec1, art1, testResumeState()); err != nil {
 		t.Fatalf("first RecordStep: %v", err)
 	}
 
@@ -315,6 +329,7 @@ func TestRecordStepWritesArtifactsAndState(t *testing.T) {
 		Type:       "agent",
 		Status:     "succeeded",
 		Attempts:   1,
+		Attempt:    1,
 		Agent:      "build",
 		Model:      "opencode-go/deepseek-v4.1-flash",
 		SessionID:  "ses_abc",
@@ -340,6 +355,7 @@ func TestRecordStepWritesArtifactsAndState(t *testing.T) {
 		Type:       "agent",
 		Status:     engine.StatusFailed,
 		Attempts:   1,
+		Attempt:    1,
 		ExitCode:   1,
 		StartedAt:  now.Add(2 * time.Second),
 		FinishedAt: now.Add(3 * time.Second),
@@ -347,7 +363,7 @@ func TestRecordStepWritesArtifactsAndState(t *testing.T) {
 		Error:      "opencode exited with code 1",
 	}
 	art2 := engine.StepArtifacts{Prompt: []byte("p2"), Output: []byte(""), Events: []byte("raw2"), Stderr: []byte("err2")}
-	if err := store.RecordStep(runID, rec2, art2); err != nil {
+	if err := store.RecordStep(runID, rec2, art2, testResumeState()); err != nil {
 		t.Fatalf("second RecordStep: %v", err)
 	}
 	for _, name := range []string{"02_implement.prompt.txt", "02_implement.output.txt", "02_implement.events.ndjson", "02_implement.stderr.txt"} {
@@ -364,13 +380,13 @@ func TestRecordStepWritesArtifactsAndState(t *testing.T) {
 	}
 
 	// Argument validation.
-	if err := store.RecordStep(runID, engine.StepRecord{Index: 0, ID: "x"}, engine.StepArtifacts{}); err == nil {
+	if err := store.RecordStep(runID, engine.StepRecord{Index: 0, ID: "x"}, engine.StepArtifacts{}, testResumeState()); err == nil {
 		t.Error("RecordStep with index 0 must return an error")
 	}
-	if err := store.RecordStep(runID, engine.StepRecord{Index: 3}, engine.StepArtifacts{}); err == nil {
+	if err := store.RecordStep(runID, engine.StepRecord{Index: 3}, engine.StepArtifacts{}, testResumeState()); err == nil {
 		t.Error("RecordStep with an empty id must return an error")
 	}
-	if err := store.RecordStep("does-not-exist", rec1, art1); err == nil {
+	if err := store.RecordStep("does-not-exist", rec1, art1, testResumeState()); err == nil {
 		t.Error("RecordStep for a missing run must return an error")
 	}
 
@@ -391,7 +407,7 @@ func TestFinishRun(t *testing.T) {
 	store, _ := fixedStore(t, now)
 	clock := now
 	store.now = func() time.Time { return clock }
-	runID := mustCreate(t, store, engine.RunMeta{FlowName: "feature", FlowYAML: []byte("x")})
+	runID := mustCreate(t, store, engine.RunMeta{FlowName: "feature", FlowYAML: []byte("x"), SaveOutput: true})
 	dir := store.runDir(runID)
 
 	rec := engine.StepRecord{
@@ -400,17 +416,18 @@ func TestFinishRun(t *testing.T) {
 		Type:       "agent",
 		Status:     engine.StatusFailed,
 		Attempts:   1,
+		Attempt:    1,
 		StartedAt:  now,
 		FinishedAt: now.Add(time.Second),
 		DurationMS: 1000,
 		Error:      "boom",
 	}
-	if err := store.RecordStep(runID, rec, engine.StepArtifacts{}); err != nil {
+	if err := store.RecordStep(runID, rec, engine.StepArtifacts{}, testResumeState()); err != nil {
 		t.Fatal(err)
 	}
 
 	clock = now.Add(5 * time.Second)
-	if err := store.FinishRun(runID, engine.StatusFailed, `step #1 "plan": boom`); err != nil {
+	if err := store.FinishRun(runID, engine.StatusFailed, `step #1 "plan": boom`, testResumeState()); err != nil {
 		t.Fatalf("FinishRun: %v", err)
 	}
 	st := readStateFile(t, dir)
@@ -433,9 +450,9 @@ func TestFinishRun(t *testing.T) {
 	// Success status and empty error.
 	clock = now.Add(time.Minute)
 	store.rand = bytes.NewReader([]byte{5, 6, 7, 8})
-	runID2 := mustCreate(t, store, engine.RunMeta{FlowName: "second"})
+	runID2 := mustCreate(t, store, engine.RunMeta{FlowName: "second", SaveOutput: true})
 	clock = now.Add(2 * time.Minute)
-	if err := store.FinishRun(runID2, engine.StatusSucceeded, "old message"); err != nil {
+	if err := store.FinishRun(runID2, engine.StatusSucceeded, "old message", testResumeState()); err != nil {
 		t.Fatalf("FinishRun success: %v", err)
 	}
 	st2 := readStateFile(t, store.runDir(runID2))
@@ -445,7 +462,7 @@ func TestFinishRun(t *testing.T) {
 	if st2.FinishedAt != "2026-12-20T12:32:45Z" {
 		t.Errorf("second run finished_at = %q", st2.FinishedAt)
 	}
-	if err := store.FinishRun(runID2, engine.StatusSucceeded, ""); err != nil {
+	if err := store.FinishRun(runID2, engine.StatusSucceeded, "", testResumeState()); err != nil {
 		t.Fatal(err)
 	}
 	st2 = readStateFile(t, store.runDir(runID2))
@@ -453,17 +470,17 @@ func TestFinishRun(t *testing.T) {
 		t.Errorf("status/error = %q/%q", st2.Status, st2.Error)
 	}
 
-	if err := store.FinishRun(runID2, engine.StatusRunning, ""); err == nil {
+	if err := store.FinishRun(runID2, engine.StatusRunning, "", testResumeState()); err == nil {
 		t.Error("FinishRun with running status must return an error")
 	}
-	if err := store.FinishRun("does-not-exist", engine.StatusFailed, "x"); err == nil {
+	if err := store.FinishRun("does-not-exist", engine.StatusFailed, "x", testResumeState()); err == nil {
 		t.Error("FinishRun for a missing run must return an error")
 	}
 }
 
 func TestRunJSONValidThroughLifecycle(t *testing.T) {
 	store := New(t.TempDir())
-	runID := mustCreate(t, store, engine.RunMeta{FlowName: "lifecycle", FlowPath: "f.yaml", FlowYAML: []byte("name: lifecycle")})
+	runID := mustCreate(t, store, engine.RunMeta{FlowName: "lifecycle", FlowPath: "f.yaml", FlowYAML: []byte("name: lifecycle"), SaveOutput: true})
 	dir := store.runDir(runID)
 
 	check := func(stage string) {
@@ -489,15 +506,16 @@ func TestRunJSONValidThroughLifecycle(t *testing.T) {
 			Type:       "agent",
 			Status:     engine.StatusSucceeded,
 			Attempts:   1,
+			Attempt:    1,
 			StartedAt:  time.Now(),
 			FinishedAt: time.Now(),
 		}
-		if err := store.RecordStep(runID, rec, engine.StepArtifacts{Prompt: []byte("p"), Output: []byte("o")}); err != nil {
+		if err := store.RecordStep(runID, rec, engine.StepArtifacts{Prompt: []byte("p"), Output: []byte("o")}, testResumeState()); err != nil {
 			t.Fatalf("RecordStep %d: %v", i, err)
 		}
 		check("record")
 	}
-	if err := store.FinishRun(runID, engine.StatusSucceeded, ""); err != nil {
+	if err := store.FinishRun(runID, engine.StatusSucceeded, "", testResumeState()); err != nil {
 		t.Fatal(err)
 	}
 	check("finish")
@@ -519,7 +537,7 @@ func TestRunJSONValidThroughLifecycle(t *testing.T) {
 		"01_step_a.events.ndjson", "01_step_a.output.txt", "01_step_a.prompt.txt", "01_step_a.stderr.txt",
 		"02_step_b.events.ndjson", "02_step_b.output.txt", "02_step_b.prompt.txt", "02_step_b.stderr.txt",
 		"03_step_c.events.ndjson", "03_step_c.output.txt", "03_step_c.prompt.txt", "03_step_c.stderr.txt",
-		"flow.yaml", "run.json",
+		"flow.yaml", "lock", "run.json",
 	}
 	if strings.Join(names, ",") != strings.Join(want, ",") {
 		t.Errorf("run directory contents:\n got: %v\nwant: %v", names, want)

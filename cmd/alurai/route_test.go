@@ -274,6 +274,7 @@ func TestRunLoopSuccessEndToEnd(t *testing.T) {
 		"run_id: " + runID + "\n" +
 		"flow: loop-cli\n" +
 		"steps: implement=succeeded, qa=succeeded, implement=succeeded, qa=succeeded, final=succeeded\n" +
+		"state: " + artifactsDir + "/\n" +
 		"artifacts: " + artifactsDir + "/\n" +
 		"output:\n" +
 		"FINAL_OK\n"
@@ -429,11 +430,14 @@ func TestRunLoopWithoutSaveOutputWritesNothing(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("exit code = %d, want 0\nstdout:\n%s\nstderr:\n%s", code, stdout.String(), stderr.String())
 	}
+	runID := extractRunID(t, stdout.String())
+	runDir := filepath.Join(projectDir, ".alurai", "runs", runID)
 	wantReport := "status: succeeded\n" +
-		"run_id: " + extractRunID(t, stdout.String()) + "\n" +
+		"run_id: " + runID + "\n" +
 		"flow: loop-cli\n" +
 		"steps: implement=succeeded, qa=succeeded, implement=succeeded, qa=succeeded, final=succeeded\n" +
-		"artifacts: not saved\n" +
+		"state: " + runDir + "/\n" +
+		"artifacts: core-only\n" +
 		"output:\n" +
 		"FINAL_OK\n"
 	if stdout.String() != wantReport {
@@ -445,7 +449,16 @@ func TestRunLoopWithoutSaveOutputWritesNothing(t *testing.T) {
 	if _, err := os.Stat(marker); err != nil {
 		t.Errorf("fake harness should have been called: %v", err)
 	}
-	assertNoRunsDir(t, projectDir)
+	for _, name := range []string{"run.json", "flow.yaml", "lock"} {
+		if _, err := os.Stat(filepath.Join(runDir, name)); err != nil {
+			t.Errorf("core state file %s missing: %v", name, err)
+		}
+	}
+	for _, name := range []string{"alurai.log.jsonl", "01_implement.prompt.txt", "01_implement.events.ndjson", "01_implement.stderr.txt"} {
+		if _, err := os.Stat(filepath.Join(runDir, name)); !os.IsNotExist(err) {
+			t.Errorf("full artifact %s must not exist without -save-output: %v", name, err)
+		}
+	}
 }
 
 func TestRunLoopMaxRoundsFailureEndToEnd(t *testing.T) {
@@ -468,6 +481,7 @@ func TestRunLoopMaxRoundsFailureEndToEnd(t *testing.T) {
 		"steps: implement=succeeded, qa=succeeded, implement=succeeded, qa=succeeded, implement=succeeded, qa=succeeded\n" +
 		"failed_step: qa\n" +
 		"error: " + wantErr + "\n" +
+		"state: " + artifactsDir + "/\n" +
 		"artifacts: " + artifactsDir + "/\n"
 	if stdout.String() != wantReport {
 		t.Errorf("report:\ngot:\n%s\nwant:\n%s", stdout.String(), wantReport)

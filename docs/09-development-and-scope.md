@@ -13,7 +13,9 @@ bun test examples/opencode/plugins/alurai.test.ts  # plugin parse/binding tests
 
 The test suite never calls a real model or the OpenCode CLI; integration with
 OpenCode was verified manually using fake binaries, a standalone OpenCode
-server, and a real flow.
+server, and a real flow. Resume, state persistence, locking, and corruption
+paths are covered by offline store/engine/CLI tests (including `-race` on
+store/engine/CLI) and plugin tests with fake binaries.
 
 ## MVP scope
 
@@ -38,9 +40,17 @@ explicit flow selection via `-flow <path>` on `run`/`validate` and leading
 `--flow <path>` / `--flow=<path>` on `/run-flow` (multiple flow files per
 project, no fallback when explicitly selected), an optional per-step attempt
 timeout (`-timeout`, disabled by default; the same limit applies to every
-attempt), bounded retries/failure jumps, fail-fast default, opt-in artifacts +
-`run.json` (`-save-output`, off by default), JSONL logs, a deterministic final
-report, `alurai install-command`, and the `/run-flow` OpenCode integration
+attempt), bounded retries/failure jumps, fail-fast default, always-saved core
+run state (`run.json`, `flow.yaml` snapshot, successful step outputs, per-run
+lock) with additive resume state and atomic updates, opt-in full artifacts and
+logs (`-save-output`: prompts, events, stderr, `alurai.log.jsonl`), `alurai
+resume` (deterministic 0/1/more-than-1 candidate selection, explicit run IDs,
+read-only `-check`, `-timeout` override, `-parent-session`, `-save-output`,
+rejection of succeeded/active-locked/corrupt runs, stale-lock cleanup on Unix,
+bounded outputs/snapshots), `/run-flow --resume` and
+`/run-flow --resume=<run-id>` with pre-check and session-ownership validation,
+a deterministic final report, `alurai install-command`, and the `/run-flow`
+OpenCode integration
 (plugin-registered `/run-flow` command and `alurai_run` tool, native child
 sessions for each step, no extra agent, clean Markdown chat result with compact
 safe metadata, safe failure/cancel status, and scoped inbox-notification
@@ -113,8 +123,31 @@ per-attempt metadata.
 (mutually exclusive); it is loaded as a bounded regular file from the project
 root and rendered as the prompt template, with the same `.File`/`.JSON`/`.Loop`/
 `.Failure` support and offline validation. Like `.File`, it is re-read per
-attempt and its rendered content is stored in prompt artifacts while the
-`flow.yaml` snapshot stores only the path.
+attempt (including new attempts after resume) and its rendered content is
+stored in prompt artifacts only with `-save-output` while the `flow.yaml`
+snapshot stores only the path.
+
+Resume is additive and deterministic: every run saves core state under
+`.alurai/runs/<run-id>/`, and `alurai resume` (or `/run-flow --resume` /
+`/run-flow --resume=<run-id>`) continues the same run from its saved cursor.
+Resume uses the saved `flow.yaml` snapshot (validated offline against `-dir`),
+so later project flow edits do not apply; `prompt_file`/`.File` files are
+re-read per new attempt. Succeeded steps are not rerun; a failed or interrupted
+step runs again as the next attempt with the same run ID, while old attempts
+remain in `run.json` and the report. Route/failure counters persist (so
+`max_rounds` is still enforced and an exhausted limit fails safely); the retry
+budget is fresh for a step execution started after resume. Restored
+`.Steps.<id>.Output`/`.JSON`, `.Loop`, and `.Failure` keep prompts consistent
+with an uninterrupted run. A succeeded run or a run locked by an active process
+cannot be resumed; state/output corruption (including files over the 16 MiB
+`run.json`, 1 MiB snapshot, or 64 MiB output limits) is rejected safely before
+any harness call. Core state (which contains input, model output, and validated
+JSON values) and full artifacts (with `-save-output`) are sensitive local data
+under `.alurai/runs/`: `0700`/`0600` permissions, exclude from git, do not
+share, no encryption or automatic cleanup. The per-run lock is not a project
+lock, so two concurrent runs in one project that edit the same files are not
+supported. Chat resume is only `/run-flow --resume` or
+`/run-flow --resume=<run-id>`; plain chat messages are not intercepted.
 
 Not included yet (roadmap): `on_failure` `continue`/skip-on-failure, retry
 conditions/error-type expressions, backoff jitter, forward/free `goto` for
@@ -122,10 +155,15 @@ successful `route` (failure `on_failure.goto` may target any other step),
 conditions referencing other steps, OR conditions/expressions, `shell`
 steps/gates, human gates/approval via server API, tracker, dashboard,
 `config.yaml` (project-level config), separate timeout values per step, retry
-of prompt/validation/cancellation errors, automatic cleanup/retention for saved
-runs, a flow registry/auto-discovery or short flow names/aliases (`--flow
-bugfix`), additional `/run-flow` flags beyond `--flow` and `--save-output`,
-interactive flow pickers, flow path sandboxing, token-by-token child streaming
+of prompt/validation/cancellation errors, `alurai runs list`/`clean` and
+automatic cleanup/retention for saved runs, cross-process automatic retry,
+plain chat-message detection for resume (no verified `chat.message`-style hook
+was available in OpenCode v2.6.6; only `/run-flow --resume` and
+`/run-flow --resume=<run-id>` are supported), concurrent runs in the same
+project for steps that modify the same files, a flow registry/auto-discovery or
+short flow names/aliases (`--flow bugfix`), additional `/run-flow` flags beyond
+`--flow`, `--save-output`, and `--resume`, interactive flow pickers, flow path
+sandboxing, token-by-token child streaming
 into the parent chat column, custom TUI presenters for progress metadata, and
 full JSON Schema features
 (nested objects/arrays, `$ref`, `oneOf`/`anyOf`, patterns, formats, bounds, and
@@ -138,10 +176,12 @@ error-bearing conversion methods; `internal/flow` validates contracts, route
 configuration, `on_failure` policies, prompt sources (`prompt`/`prompt_file`),
 template `.JSON`/`.Loop`/`.Failure` access, and sanitizes template execution
 errors, and `internal/engine` performs runtime validation, bounded retry/failure
-route evaluation, and per-attempt execution after the harness succeeds and
-before a step is marked successful. The test suite includes unit tests for
-configuration/schema/route/failure policy, prompt_file loading, exact condition
-matching, strict parsing, template/dry-run, engine fail-fast/retries/failure
-jumps/privacy/loops, store per-attempt artifacts/fields, CLI with fake
-harnesses, and example/docs contract checks; none of them call a real model or
-OpenCode binary.
+route evaluation, per-attempt execution after the harness succeeds and before a
+step is marked successful, resume state validation, output/JSON integrity
+verification, and deterministic candidate selection. The test suite includes
+unit tests for configuration/schema/route/failure policy, prompt_file loading,
+exact condition matching, strict parsing, template/dry-run, engine
+fail-fast/retries/failure jumps/privacy/loops/resume, store per-attempt
+artifacts/fields/locks/atomic writes/symlink and FIFO rejection, CLI with fake
+harnesses (run and resume), plugin tests, and example/docs contract checks; none
+of them call a real model or OpenCode binary.

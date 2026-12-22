@@ -13,17 +13,22 @@ import (
 type RunStatus string
 
 const (
-	StatusRunning   RunStatus = "running"
-	StatusSucceeded RunStatus = "succeeded"
-	StatusFailed    RunStatus = "failed"
+	StatusRunning     RunStatus = "running"
+	StatusSucceeded   RunStatus = "succeeded"
+	StatusFailed      RunStatus = "failed"
+	StatusInterrupted RunStatus = "interrupted"
 )
 
-// RunMeta is the metadata passed to RunStore.CreateRun.
+// RunMeta is the metadata passed to RunStore.CreateRun and persisted in
+// run.json. FlowYAML is the original YAML snapshot for flow.yaml.
 type RunMeta struct {
-	FlowName string
-	FlowPath string
-	FlowYAML []byte // original YAML snapshot for flow.yaml
-	Input    string
+	FlowName        string
+	FlowPath        string
+	FlowYAML        []byte
+	Input           string
+	Timeout         time.Duration
+	ParentSessionID string
+	SaveOutput      bool
 }
 
 // StepRecord is the state of one step attempt saved to run.json.
@@ -92,9 +97,24 @@ type RunOptions struct {
 	LogLevel slog.Level    // zero value = INFO
 	// FlowPath is the resolved flow path to write to run.json.
 	FlowPath string
+	// ParentSessionID is recorded in run.json for audit and chat filtering.
+	ParentSessionID string
+	// SaveOutput enables full per-attempt artifacts (prompt, events, stderr,
+	// log). Core resume state is always saved.
+	SaveOutput bool
 	// OnStepStart, when non-nil, is called before each step starts.
 	// The CLI uses it to write progress to stderr.
 	OnStepStart func(index, total int, stepID string)
+}
+
+// ResumeOptions are the options for Runner.Resume.
+type ResumeOptions struct {
+	RunID            string
+	Dir              string
+	LogLevel         slog.Level
+	TimeoutOverride  *time.Duration // nil = keep the stored timeout
+	EnableSaveOutput bool           // OR-enabled with the stored save_output
+	OnStepStart      func(index, total int, stepID string)
 }
 
 // RunResult is the run result summary for the final CLI report.
@@ -105,6 +125,7 @@ type RunResult struct {
 	Steps      []StepRecord
 	FailedStep string
 	Output     string
+	SaveOutput bool
 }
 
 // ArtifactFiles returns the standard artifact file names for a step attempt 1:
@@ -123,4 +144,87 @@ func ArtifactFilesForAttempt(index int, id string, attempt int) (prompt, output,
 		prefix = fmt.Sprintf("%s.attempt-%d", prefix, attempt)
 	}
 	return prefix + ".prompt.txt", prefix + ".output.txt", prefix + ".events.ndjson", prefix + ".stderr.txt"
+}
+
+// NextAction is the deterministic resume cursor committed after each step
+// attempt and transition.
+type NextAction struct {
+	Kind      string `json:"kind"` // "step" | "complete" | "route_limit" | "failure_limit"
+	StepID    string `json:"step_id,omitempty"`
+	GotoID    string `json:"goto_id,omitempty"`
+	MaxRounds int    `json:"max_rounds,omitempty"`
+}
+
+// OutputRef records one successful step output file and its validated JSON.
+type OutputRef struct {
+	Attempt int
+	File    string
+	SHA256  string
+	Size    int64
+	JSON    flow.JSONObject
+}
+
+// ResumeState is the explicit, versioned resume state stored in run.json.
+type ResumeState struct {
+	Version         int
+	Next            NextAction
+	StepOutputs     map[string]OutputRef
+	LastOutputStep  string
+	Loop            flow.LoopContext
+	Failure         flow.FailureContext
+	RouteCounters   map[string][]int
+	FailureCounters map[string]int
+	Attempts        map[string]int
+}
+
+// RunSnapshot is the full persisted run state loaded from run.json.
+type RunSnapshot struct {
+	Meta        RunMeta
+	Status      RunStatus
+	Error       string
+	StartedAt   time.Time
+	FinishedAt  time.Time
+	UpdatedAt   time.Time
+	ResumeCount int
+	Steps       []StepRecord
+	Resume      ResumeState
+}
+
+// RunSummary is safe candidate metadata derived from a run directory. It never
+// contains input, prompts, outputs, JSON values, feedback, raw errors, or stderr.
+type RunSummary struct {
+	RunID           string
+	FlowName        string
+	Status          RunStatus
+	LastStep        string
+	Progress        string
+	UpdatedAt       string
+	ParentSessionID string
+	Resumable       bool
+	Reason          string
+	LockPID         int
+}
+
+// InitialResumeState builds the starting resume cursor for a validated flow.
+func InitialResumeState(f *flow.Flow) ResumeState {
+	state := ResumeState{
+		Version:         1,
+		StepOutputs:     map[string]OutputRef{},
+		Loop:            flow.LoopContext{Outcome: flow.JSONObject{}},
+		RouteCounters:   map[string][]int{},
+		FailureCounters: map[string]int{},
+		Attempts:        map[string]int{},
+	}
+	if f == nil || len(f.Steps) == 0 {
+		state.Next = NextAction{Kind: "complete"}
+		return state
+	}
+	for i := range f.Steps {
+		step := f.Steps[i]
+		if routes := step.Routes(); len(routes) > 0 {
+			state.RouteCounters[step.ID] = make([]int, len(routes))
+		}
+	}
+	state.Next = NextAction{Kind: "step", StepID: f.Steps[0].ID}
+	return state
 }

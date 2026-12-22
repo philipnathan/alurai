@@ -21,11 +21,14 @@ alurai run
 ```
 
 `alurai run` is synchronous: it prints progress to stderr and the deterministic
-report to stdout. By default it does **not** save run artifacts; add
-`-save-output` to write `.alurai/runs/<run-id>/` (flow snapshot, `run.json`,
-logs, and prompt/output/events/stderr files per step attempt):
+report to stdout. Every run saves its core state and successful step outputs
+under `.alurai/runs/<run-id>/` (`flow.yaml` snapshot, `run.json`, output files,
+and lock) so it can be resumed later. Add `-save-output` to also save full
+artifacts and logs (rendered prompts, raw events, stderr, and
+`alurai.log.jsonl`):
 
 ```bash
+alurai run -input "shopping cart feature"
 alurai run -input "shopping cart feature" -save-output
 ```
 
@@ -82,7 +85,8 @@ optional.
    and the error names the reference path and reason. With `-save-output` the
    rendered `NN_<id>.prompt.txt` includes the prompt file and `.File` content;
    the operational `alurai.log.jsonl` never contains prompt or file content.
-   Without `-save-output`, no `.alurai/runs/` folder is created.
+   Without `-save-output`, no prompt, events, stderr, or log files are created
+   (core state and output files are still saved for resume).
 4. Each step attempt then runs:
    - **terminal mode** (default): each step runs through
      `opencode run --format json --archived`;
@@ -113,19 +117,25 @@ optional.
    rework. Failed steps never evaluate routes and cancellation never retries or
    jumps.
 5. A deterministic final report is printed to stdout and progress goes to
-   stderr. With `-save-output`, Alurai creates `.alurai/runs/<run-id>/` and
-   stores the flow snapshot, `run.json`, the operational log, and four artifact
-   files per attempted step (including failed retry/output-validation attempts,
-   whose `.output.txt` holds the raw output). Attempt 1 uses `NN_<id>.*`;
-   repeated attempts of the same step (route loops, failure `goto` re-entries,
-   and retries) use `NN_<id>.attempt-N.*` so they never overwrite each other.
-   `run.json` records one entry per attempt with additive `attempt`,
-   `retry_attempt`, `loop_from`, `loop_round`, `failure_from`, and
-   `failure_round` fields. Without `-save-output`, nothing is written under
-   `.alurai/runs/`. Prompt artifacts (`NN_<id>.prompt.txt`) can contain project
+   stderr. Every run creates `.alurai/runs/<run-id>/` and stores the core state:
+   the flow snapshot, `run.json`, the raw output of each successful step attempt,
+   and the run lock. With `-save-output`, it additionally stores the operational
+   log and four artifact files per attempted step (including failed retries and
+   output-validation attempts, whose `.output.txt` holds the raw output). Attempt
+   1 uses `NN_<id>.*`; repeated attempts of the same step (route loops, failure
+   `goto` re-entries, retries, and resume attempts) use `NN_<id>.attempt-N.*` so
+   they never overwrite each other. `run.json` records one entry per attempt with
+   additive `attempt`, `retry_attempt`, `loop_from`, `loop_round`,
+   `failure_from`, and `failure_round` fields, plus additive run-level fields and
+   a resume cursor (see [Artifacts and logs](06-artifacts-and-logs.md)). The
+   report always shows `state: <run-dir>/`; `artifacts:` shows the run directory
+   when full artifacts are enabled or `core-only` otherwise. Without
+   `-save-output`, no prompt/events/stderr/log files are created. Prompt
+   artifacts (`NN_<id>.prompt.txt`, only with `-save-output`) can contain project
    file/skill content and values substituted from validated `.JSON` fields,
-   `.Loop.Outcome`, or `.Failure.Error`; treat `.alurai/runs/` as sensitive
-   local data and keep it out of git.
+   `.Loop.Outcome`, or `.Failure.Error`; core state and output files contain your
+   input and model output. Treat `.alurai/runs/` as sensitive local data, add it
+   to `.gitignore`, and do not share it.
 
 `run` is synchronous: there is no background job or daemon. `SIGINT`/`SIGTERM`
 (`Ctrl+C`), tool cancellation, or an optional per-step `-timeout` cancel the
@@ -137,6 +147,112 @@ the 5-second `WaitDelay`). In child-session mode Alurai calls the child session'
 Cancellation never retries (including while waiting between retries) and never
 takes an `on_failure` `goto`; `-timeout` applies to each attempt separately.
 
+## Resuming an unfinished run
+
+`alurai resume` continues an unfinished run in the same project from the exact
+point recorded in its `run.json` state. Every run (terminal or `/run-flow`)
+saves that core state, so resume does not require the original run to have used
+`-save-output`.
+
+```text
+alurai resume [-dir string] [-timeout duration] [-log-level string] [-save-output] [-parent-session string] [-check] [run-id]
+```
+
+`resume` does not accept `-flow` or `-input` (the flow snapshot and input are
+read from the run state); it also has no `-bin`/`-harness` flags and invokes
+`opencode` from `PATH`. Unknown flags or extra positional arguments exit `2`.
+`-dir` defaults to `.` and must be an existing directory. `-timeout`, when
+passed, overrides the run's stored per-step timeout for attempts after resume
+(`0` disables; negative exits `2`). `-parent-session` selects child-session
+mode for new attempts; without it resume uses the terminal harness.
+`-log-level` accepts `debug|info|warn|error` and applies to the operational log
+when full artifacts are enabled.
+
+### Candidate selection (0 / 1 / more than 1)
+
+The same rule applies to the CLI and the `/run-flow --resume` chat flag:
+
+1. **Explicit `run-id`**: resume only that run. It must belong to this project
+   (`-dir`), must not have already `succeeded`, and must not be locked by an
+   active process. Unsafe/invalid run IDs are rejected without falling back to
+   automatic selection.
+2. **No `run-id`**: Alurai scans resumable runs in `-dir` (status `failed`,
+   `interrupted`, or `running`/unfinished with no active lock and valid state).
+   - **0 candidates**: exit `1` with `error: no resumable run found in "..."`.
+   - **1 candidate**: resumed automatically.
+   - **More than 1 candidate**: Alurai never picks one automatically. It prints
+     a deterministic list of safe candidate metadata (`run_id`, flow name,
+     status, `last_step`, `progress`, `updated_at`), exits `1`, and asks you to
+     pass a run ID. Input, prompts, raw output, feedback, and raw errors are
+     never included in the list.
+
+When `-parent-session` is given without an explicit run ID, automatic candidate
+selection is filtered to runs created for that parent session. `-check` runs
+only the candidate selection/pre-check and prints safe JSON (`mode`, `ok`,
+`reason`, `selected_run_id`, `candidates[]`) without changing state, taking a
+lock, writing a report, or calling the harness; it exits `0` only when exactly
+one valid resumable run is selected.
+
+### What resume executes
+
+- **Flow snapshot**: resume loads and validates the `flow.yaml` snapshot saved
+  in `.alurai/runs/<run-id>/` offline against `-dir` before any step runs. Edits
+  to your project flow YAML after the run started do **not** affect resume. A
+  missing or invalid snapshot fails resume safely before the harness is called.
+- **Prompt files are re-read**: `prompt_file`/skill files and `{{ .File "..." }}`
+  paths are read again whenever a new attempt renders, so edits to those files
+  after the run started are visible on resume (the same 1 MiB/regular-file rules
+  apply). The prompt for the next step is rendered from the restored `.Input`,
+  `.Steps.<id>.Output`, `.Steps.<id>.JSON`, `.Loop`, and `.Failure` state, so it
+  matches an uninterrupted run when those files are unchanged.
+- **Succeeded steps are not rerun**: the run ID stays the same, and a successful
+  step's latest attempt output is reused. A step that failed or was interrupted
+  mid-execution runs again as a **new attempt** with the next attempt number
+  (`NN_<id>.attempt-N.*`); earlier attempts and artifacts remain recorded and
+  are never overwritten. If an output file needed for resume is missing,
+  modified, or invalid for its JSON schema, resume fails safely without calling
+  the harness or overwriting state.
+- **Counters persist; retries are fresh**: `route` counters per route entry and
+  failure-jump counters per step are not reset by resume, so `max_rounds` bounds
+  still apply and an already-exhausted limit fails safely again. The retry
+  budget (`on_failure.retry.max_attempts`) is counted fresh for a step execution
+  that starts after resume, while old attempts stay in `run.json` and the
+  report. Pending `route`/`on_failure` transitions recorded in state are honored,
+  and `on_failure`/`abort`/`goto` behaves as usual after resume. A resumed run
+  that completes ends `succeeded` (exit `0`); later failures follow the normal
+  report and exit-code rules.
+- **Rejections and locks**: a `succeeded` run cannot be resumed (start a new run
+  instead, exit `1`). A run whose lock is held by an active process is rejected
+  without calling the harness. A stale lock left by a dead process is cleared
+  safely on Unix after acquiring the OS lock; on non-Unix systems the fallback
+  lock fails closed while any lock file exists. Corrupt or incomplete state is
+  rejected with a clear safe error.
+- **Full artifacts**: `-save-output` on resume enables full artifacts (prompt,
+  events, stderr, log) for attempts run after resume. A run created with
+  `-save-output` keeps that setting on later resumes even if the flag is omitted
+  (the flag only OR-enables it; it never disables a stored `true`). Without it,
+  only core state and successful step outputs are updated.
+
+Examples:
+
+```bash
+# One resumable run in this project: resumes automatically.
+alurai resume
+
+# More than one candidate: list safe metadata, then choose explicitly.
+alurai resume -dir /path/to/project 20261222T105200Z-e0cdcf2e
+
+# Override the per-step timeout and keep full artifacts for new attempts.
+alurai resume -dir /path/to/project -timeout 20m -save-output <run-id>
+
+# Chat mode: continue the single run for this chat session, or name one.
+# /run-flow --resume
+# /run-flow --resume=<run-id>
+```
+
+A resumed run's report keeps all prior attempts in `steps:` and adds new ones,
+for example `plan=succeeded, implement=failed, implement=succeeded`.
+
 ## Example final reports
 
 Successful run with `-save-output` (`alurai run` stdout, exit code `0`):
@@ -146,20 +262,29 @@ status: succeeded
 run_id: 20261220T125249Z-cc20714e
 flow: hello
 steps: greet=succeeded
+state: .alurai/runs/20261220T125249Z-cc20714e/
 artifacts: .alurai/runs/20261220T125249Z-cc20714e/
 output:
 hello from shopping cart feature
 ```
 
-Without `-save-output` (the default), the only difference is the artifacts
-line — no run folder is created:
+Without `-save-output` (the default), core state is still saved, so `state:`
+still appears; only the `artifacts:` line changes to `core-only` (and no
+prompt/events/stderr/log files exist in the run directory):
 
 ```text
-artifacts: not saved
+status: succeeded
+run_id: 20261220T125249Z-cc20714e
+flow: hello
+steps: greet=succeeded
+state: .alurai/runs/20261220T125249Z-cc20714e/
+artifacts: core-only
+output:
+hello from shopping cart feature
 ```
 
 Failed run with `-save-output` (`alurai run` stdout, exit code `1`; stderr also
-gets the `detail:` line):
+gets the `detail:` line because the log file exists):
 
 ```text
 status: failed
@@ -168,6 +293,7 @@ flow: hello
 steps: greet=failed
 failed_step: greet
 error: step #1 "greet": opencode exited with code 1: Model unavailable: fake/missing-model
+state: .alurai/runs/20261220T125335Z-8c8fd825/
 artifacts: .alurai/runs/20261220T125335Z-8c8fd825/
 ```
 
@@ -181,7 +307,8 @@ flow: review-json
 steps: qa=succeeded, summary=failed
 failed_step: summary
 error: step #2 "summary": invalid JSON output at field "feedback": expected type string
-artifacts: not saved
+state: .alurai/runs/20261220T125400Z-0123abcd/
+artifacts: core-only
 ```
 
 A bounded loop failure report shows every attempt up to the triggering step and
@@ -194,21 +321,24 @@ flow: qa-rework
 steps: implement=succeeded, qa=succeeded, implement=succeeded, qa=succeeded, implement=succeeded, qa=succeeded
 failed_step: qa
 error: step #2 "qa": route to "implement" exceeded max_rounds (2)
-artifacts: not saved
+state: .alurai/runs/20261220T125500Z-89abcdef/
+artifacts: core-only
 ```
 
 The success report's `steps:` line likewise lists every attempt in execution
-order, so a repeated step id can appear multiple times; the `output:` section
-still contains only the last successful step's output. A run that recovered via
-retry or `on_failure` `goto` reports `status: succeeded` (exit code `0`) but
-still lists failed attempts in `steps:` and `run.json`:
+order, so a repeated step id can appear multiple times (including attempts from
+before a resume); the `output:` section still contains only the last successful
+step's output. A run that recovered via retry or `on_failure` `goto` reports
+`status: succeeded` (exit code `0`) but still lists failed attempts in `steps:`
+and `run.json`:
 
 ```text
 status: succeeded
 run_id: 20261222T041500Z-1122aabb
 flow: retry-recover
 steps: plan=failed, plan=succeeded, review=succeeded
-artifacts: not saved
+state: .alurai/runs/20261222T041500Z-1122aabb/
+artifacts: core-only
 output:
 REVIEW_OK
 ```
@@ -224,20 +354,22 @@ flow: failure-limit
 steps: implement=succeeded, qa=failed, implement=succeeded, qa=failed
 failed_step: qa
 error: step #2 "qa": on_failure goto "implement" exceeded max_rounds (1)
-artifacts: not saved
+state: .alurai/runs/20261222T041600Z-3344ccdd/
+artifacts: core-only
 ```
 
-Without `-save-output`, failure reports use `artifacts: not saved` and stderr
-has no `detail:` line (there is no log file).
+Without `-save-output` (and without a stored full-artifact setting from an
+earlier resume), failure reports use `artifacts: core-only` and stderr has no
+`detail:` line (there is no log file).
 
 Suppose OpenCode only writes the failure to stderr instead of emitting an error
 event; then the `error:` line uses `; stderr: <detail>` instead of `: <detail>`.
 
-When artifacts are saved, report paths follow the `-dir` value exactly as given:
-with the default `-dir .` the report shows relative paths such as
-`.alurai/runs/<run-id>/`; with `-dir /path/to/project` it shows absolute paths
-such as `/path/to/project/.alurai/runs/<run-id>/`. The same applies to the
-`detail:` line printed to stderr on failure.
+Report paths follow the `-dir` value exactly as given: with the default `-dir .`
+the report shows relative paths such as `.alurai/runs/<run-id>/`; with
+`-dir /path/to/project` it shows absolute paths such as
+`/path/to/project/.alurai/runs/<run-id>/`. The same applies to the `detail:`
+line printed to stderr on failure.
 
 ## Report and exit semantics
 
@@ -247,29 +379,36 @@ such as `/path/to/project/.alurai/runs/<run-id>/`. The same applies to the
   `.Steps.<id>.JSON` references, or invalid `.Loop`/`.Failure` access exit with
   code `1` and print only safe errors to stderr, without calling a model or
   writing `.alurai/runs/`.
-- On a successful `run`, `output:` contains only the **last step's** output
-  (even when that step has a validated JSON contract, it is still the raw final
-  text, not re-serialized). All step attempt outputs are in the
-  `NN_<id>.output.txt` / `NN_<id>.attempt-N.output.txt` files when artifacts
-  are saved. Failed attempts from retries or recovered `on_failure` `goto` jumps
-  remain visible in `steps:`/`run.json` while the run status is `succeeded`.
-- A failed run still prints the deterministic report to stdout. With
-  `-save-output`, it also prints `detail: <...>/alurai.log.jsonl` to stderr;
-  without it, the report says `artifacts: not saved` and there is no `detail:`
-  line. Failed JSON output validation (after retries), exhausted step failures,
-  and `route`/`on_failure` `max_rounds` failures follow this same deterministic
+- On a successful `run` or `resume`, `output:` contains only the **last step's**
+  output (even when that step has a validated JSON contract, it is still the raw
+  final text, not re-serialized). Successful step attempt outputs are always
+  saved in `NN_<id>.output.txt` / `NN_<id>.attempt-N.output.txt`; failed
+  attempts' raw output files are saved only with `-save-output`. Failed attempts
+  from retries or recovered `on_failure` `goto` jumps remain visible in
+  `steps:`/`run.json` while the run status is `succeeded`; resume preserves old
+  attempts and appends new ones.
+- A failed run still prints the deterministic report to stdout. The report
+  always contains `state: <run-dir>/` for runs that reached run creation;
+  `artifacts:` is the run directory path when full artifacts are enabled and
+  `core-only` otherwise. When a log file actually exists (`-save-output`, or a
+  run previously saved with it), stderr also gets `detail:
+  <...>/alurai.log.jsonl`; otherwise there is no `detail:` line. Failed JSON
+  output validation (after retries), exhausted step failures, and
+  `route`/`on_failure` `max_rounds` failures follow this same deterministic
   report shape and exit with code `1`.
 - If a run fails before a run is created (including invalid
   `output`/`route`/`on_failure` config or template/prompt_file validation),
   stdout is empty and the error only goes to stderr. No harness call, report, or
-  `.alurai/runs/` directory is created.
-- On success (including recoveries), the report `output:` and with
-  `-save-output` the raw step artifacts can contain model output and substituted
-  JSON/Loop/Failure values. Treat them as sensitive local data;
-  `alurai.log.jsonl`, `run.json` errors for JSON/route failures, and stderr
-  never contain raw model output, field values, or snippets, though harness
-  errors may include a bounded stderr tail in the report/run.json (not the
-  operational log).
+  `.alurai/runs/` directory is created. A resume rejected by preflight (no
+  candidate, invalid run ID, already succeeded, active lock, or corrupt state)
+  prints only a safe error to stderr and exits `1` (usage/flag errors exit `2`).
+- On success (including recoveries), the report `output:`, core state/output
+  files, and (with `-save-output`) the raw step artifacts can contain model
+  output and substituted JSON/Loop/Failure values. Treat them as sensitive local
+  data; `alurai.log.jsonl`, the report, and stderr never contain raw invalid
+  output, field values, or snippets beyond a bounded harness stderr tail in
+  harness errors, though `run.json`/output files and restored resume state do
+  store raw output and validated JSON values.
 - Exit codes are listed in [CLI reference](07-cli-reference.md#exit-codes).
 
 Artifacts and log file details are in

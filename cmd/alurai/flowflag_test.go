@@ -771,14 +771,19 @@ func TestFlowFlagWithoutSaveOutputAndDuplicateNames(t *testing.T) {
 		if code != 0 {
 			t.Fatalf("exit code = %d, want 0\nstdout:\n%s\nstderr:\n%s", code, stdout.String(), stderr.String())
 		}
+		runID := extractRunID(t, stdout.String())
+		runDir := filepath.Join(projectDir, ".alurai", "runs", runID)
 		if !strings.Contains(stdout.String(), "flow: shared\n") ||
-			!strings.Contains(stdout.String(), "artifacts: not saved\n") {
+			!strings.Contains(stdout.String(), "state: "+runDir+"/\n") ||
+			!strings.Contains(stdout.String(), "artifacts: core-only\n") {
 			t.Errorf("unexpected report:\n%s", stdout.String())
 		}
 		if !strings.Contains(stderr.String(), "one_step") {
 			t.Errorf("stderr = %q, want one_step", stderr.String())
 		}
-		assertNoRunsDir(t, projectDir)
+		if _, err := os.Stat(filepath.Join(runDir, "run.json")); err != nil {
+			t.Errorf("core run.json missing: %v", err)
+		}
 	})
 
 	t.Run("duplicate flow names distinguished by metadata and snapshot", func(t *testing.T) {

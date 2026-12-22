@@ -72,6 +72,7 @@ type fakeStore struct {
 	artifacts      []StepArtifacts
 	finishStatuses []RunStatus
 	finishErrors   []string
+	state          ResumeState
 
 	createErr   error
 	onCreate    func()
@@ -81,12 +82,13 @@ type fakeStore struct {
 	finishErr   error
 }
 
-func (s *fakeStore) CreateRun(meta RunMeta) (string, error) {
+func (s *fakeStore) CreateRun(meta RunMeta, state ResumeState) (string, error) {
 	s.createCalls++
 	if s.createErr != nil {
 		return "", s.createErr
 	}
 	s.meta = meta
+	s.state = state
 	if s.createdRunID == "" {
 		s.createdRunID = "run-1"
 	}
@@ -104,21 +106,44 @@ func (s *fakeStore) OpenLog(runID string) (io.WriteCloser, error) {
 	return &bufWriteCloser{w: &s.logBuf, closed: &s.logClosed}, nil
 }
 
-func (s *fakeStore) RecordStep(runID string, rec StepRecord, art StepArtifacts) error {
+func (s *fakeStore) RecordStep(runID string, rec StepRecord, art StepArtifacts, state ResumeState) error {
 	if s.recordErr != nil && rec.Index == s.recordErrAt {
 		return s.recordErr
 	}
 	s.records = append(s.records, rec)
 	s.artifacts = append(s.artifacts, art)
+	s.state = state
 	return nil
 }
 
-func (s *fakeStore) FinishRun(runID string, status RunStatus, errMsg string) error {
+func (s *fakeStore) FinishRun(runID string, status RunStatus, errMsg string, state ResumeState) error {
 	if s.finishErr != nil {
 		return s.finishErr
 	}
 	s.finishStatuses = append(s.finishStatuses, status)
 	s.finishErrors = append(s.finishErrors, errMsg)
+	s.state = state
+	return nil
+}
+
+func (s *fakeStore) LoadRun(string) (RunSnapshot, error) {
+	return RunSnapshot{}, errors.New("fakeStore LoadRun not implemented")
+}
+
+func (s *fakeStore) LoadFlowSnapshot(string) ([]byte, error) {
+	return s.meta.FlowYAML, nil
+}
+
+func (s *fakeStore) ReadOutput(string, OutputRef) ([]byte, error) {
+	return nil, errors.New("fakeStore ReadOutput not implemented")
+}
+
+func (s *fakeStore) AcquireRun(string) error         { return nil }
+func (s *fakeStore) ReleaseRun(string) error         { return nil }
+func (s *fakeStore) ListRuns() ([]RunSummary, error) { return nil, nil }
+
+func (s *fakeStore) SaveState(runID string, state ResumeState, saveOutput *bool, timeout *time.Duration, status RunStatus) error {
+	s.state = state
 	return nil
 }
 

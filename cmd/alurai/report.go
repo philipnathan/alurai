@@ -8,9 +8,10 @@ import (
 )
 
 // formatRunReport builds the deterministic final report for stdout, for both
-// successful and failed runs. When saved is false (no -save-output), the
-// artifacts line says "not saved" instead of pointing to a nonexistent path.
-func formatRunReport(res engine.RunResult, runErr error, artifactsDir string, saved bool) string {
+// successful and failed runs. Core run state is always saved, so state always
+// points at the run directory; artifacts shows the run path only when full
+// artifacts (-save-output) are enabled, otherwise "core-only".
+func formatRunReport(res engine.RunResult, runErr error, runDir string, saved bool) string {
 	failed := runErr != nil || res.Status == engine.StatusFailed
 	status := string(engine.StatusSucceeded)
 	if failed {
@@ -27,9 +28,11 @@ func formatRunReport(res engine.RunResult, runErr error, artifactsDir string, sa
 		parts = append(parts, fmt.Sprintf("%s=%s", step.ID, step.Status))
 	}
 	fmt.Fprintf(&b, "steps: %s\n", strings.Join(parts, ", "))
-	artifacts := "not saved"
+
+	runPath := strings.TrimRight(runDir, "/") + "/"
+	artifacts := "core-only"
 	if saved {
-		artifacts = strings.TrimRight(artifactsDir, "/") + "/"
+		artifacts = runPath
 	}
 
 	if failed {
@@ -41,10 +44,19 @@ func formatRunReport(res engine.RunResult, runErr error, artifactsDir string, sa
 			errMsg = singleLine(runErr.Error())
 		}
 		fmt.Fprintf(&b, "error: %s\n", errMsg)
+		if runPath == "/" {
+			// runDir was empty (unit tests may call without a run dir).
+			fmt.Fprintf(&b, "artifacts: %s\n", artifacts)
+			return b.String()
+		}
+		fmt.Fprintf(&b, "state: %s\n", runPath)
 		fmt.Fprintf(&b, "artifacts: %s\n", artifacts)
 		return b.String()
 	}
 
+	if runPath != "/" {
+		fmt.Fprintf(&b, "state: %s\n", runPath)
+	}
 	fmt.Fprintf(&b, "artifacts: %s\n", artifacts)
 	fmt.Fprintf(&b, "output:\n%s\n", strings.TrimRight(res.Output, "\r\n"))
 	return b.String()

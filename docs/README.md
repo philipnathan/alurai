@@ -4,9 +4,11 @@ Alurai is a small Go program that runs ordered agent steps from a YAML flow
 file through OpenCode. It works in two modes:
 
 - **Terminal** — `alurai run` runs each step through
-  `opencode run --format json --archived`.
+  `opencode run --format json --archived`; `alurai resume` continues an
+  unfinished run from its saved state.
 - **OpenCode chat** — `/run-flow` (installed as a small OpenCode plugin) runs
-  each step as a native OpenCode child session.
+  each step as a native OpenCode child session and resumes with
+  `/run-flow --resume` or `/run-flow --resume=<run-id>`.
 
 > **Scope:** Alurai makes the **flow** deterministic, not the model. It does not
 > replace OpenCode or control how the AI reasons. Agents, models, skills, MCP
@@ -20,11 +22,11 @@ file through OpenCode. It works in two modes:
 |---|---|
 | [Install Alurai](01-install.md) | Prerequisites, building the CLI, `PATH`, installing/upgrading the OpenCode plugin |
 | [Write flows](02-writing-flows.md) | YAML format, step fields, prompt variables, per-step skill files (`prompt_file`), validated JSON output, bounded routes/loops, failure handling (`on_failure`), validation rules |
-| [Run flows from the terminal](03-running-terminal.md) | `validate`, `run`, report examples, timeouts, cancellation |
-| [Use Alurai in OpenCode chat](04-using-in-opencode.md) | `/run-flow` flags, how child sessions work, limitations |
+| [Run flows from the terminal](03-running-terminal.md) | `validate`, `run`, `resume`, report examples, timeouts, cancellation |
+| [Use Alurai in OpenCode chat](04-using-in-opencode.md) | `/run-flow` flags (`--flow`, `--resume`, `--save-output`), how child sessions work, limitations |
 | [Flow resolution](05-flow-resolution.md) | Default and global flow locations, `-flow` rules |
-| [Artifacts and logs](06-artifacts-and-logs.md) | `-save-output`, `run.json`, logs, inspection |
-| [CLI reference](07-cli-reference.md) | Every flag, default, and exit code |
+| [Artifacts and logs](06-artifacts-and-logs.md) | Always-saved core state, `-save-output`, `run.json`, logs, resume layout, inspection |
+| [CLI reference](07-cli-reference.md) | Every flag, default, and exit code, including `resume` |
 | [Permissions and troubleshooting](08-permissions-and-troubleshooting.md) | OpenCode permissions and fixes for common errors |
 | [Development and scope](09-development-and-scope.md) | Build/test commands, MVP scope, roadmap |
 
