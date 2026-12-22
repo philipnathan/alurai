@@ -72,6 +72,13 @@ Reload OpenCode (`opencode reload` or `/reload`), then in chat in your project:
 /run-flow shopping cart feature
 ```
 
+`/run-flow` appears as a normal user chat message, then the assistant replies
+with a normal Markdown chat message: the last step's output is the main rendered
+content, followed by compact metadata (status, flow, run ID, steps, artifacts).
+Progress appears through the tool running state and the Subagents panel
+(`Alurai: <step-id>`); failures show a safe summary instead of raw
+report/stderr output. See [Use Alurai in OpenCode chat](docs/04-using-in-opencode.md).
+
 ## Documentation
 
 | Page | What it covers |

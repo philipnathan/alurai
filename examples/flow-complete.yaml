@@ -48,7 +48,7 @@ on_failure:
 steps:
   - id: plan
     type: agent
-    prompt_file: skills/plan/SKILL.md
+    prompt_file: examples/skills/plan/SKILL.md
   - id: implement
     type: agent
     agent: build

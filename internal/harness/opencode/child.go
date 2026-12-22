@@ -20,12 +20,20 @@ import (
 )
 
 const (
-	apiServerEnv            = "OPENCODE_API_SERVER"
+	apiServerEnv = "OPENCODE_API_SERVER"
+	// ChildSessionEventsEnv opts in to a machine-readable stderr line
+	// ("alurai-child-session: <id>") so the OpenCode plugin can scope its
+	// context-hook fallback to verified Alurai child sessions. It is not set
+	// for terminal runs, leaving their stderr contract unchanged.
+	ChildSessionEventsEnv   = "ALURAI_PLUGIN_CHILD_EVENTS"
 	defaultPollInterval     = 500 * time.Millisecond
 	defaultMaxPollInterval  = 5 * time.Second
 	messagePageLimit        = 200
-	childInterruptTimeout   = 10 * time.Second
+	childInterruptTimeout   = 5 * time.Second
 	childAPIFirstLineMaxLen = 200
+
+	defaultInboxCleanupTimeout  = 1500 * time.Millisecond
+	defaultInboxCleanupInterval = 75 * time.Millisecond
 )
 
 // ChildHarness runs each step in a native OpenCode child session linked to a
@@ -41,6 +49,14 @@ type ChildHarness struct {
 	// defaults; tests set small values.
 	PollInterval    time.Duration
 	MaxPollInterval time.Duration
+
+	// OnChildSession, when set, is called with the native child session ID as
+	// soon as OpenCode creates it. The plugin uses this out-of-band signal to
+	// scope its context hook fallback to verified Alurai child sessions.
+	OnChildSession func(childSessionID string)
+
+	inboxCleanupTimeout  time.Duration
+	inboxCleanupInterval time.Duration
 }
 
 var _ engine.Harness = (*ChildHarness)(nil)
@@ -137,6 +153,9 @@ func (h *ChildHarness) Run(ctx context.Context, req engine.AgentRequest) (engine
 		return res, errors.New("opencode created a child session without an id")
 	}
 	res.SessionID = info.ID
+	if h.OnChildSession != nil {
+		h.OnChildSession(info.ID)
+	}
 	log.Debug("child session created",
 		slog.String("session_id", info.ID),
 		slog.String("agent", req.Agent),
@@ -147,8 +166,10 @@ func (h *ChildHarness) Run(ctx context.Context, req engine.AgentRequest) (engine
 	if _, err := h.api(ctx, req.Dir, "post", "/api/session/"+info.ID+"/prompt", map[string]string{"text": req.Prompt}); err != nil {
 		if ctx.Err() != nil {
 			h.interrupt(info.ID, req.Dir)
+			h.cancelChildSubagentNotification(req.Dir, info.ID, log)
 			return res, childContextError(ctx)
 		}
+		h.cancelChildSubagentNotification(req.Dir, info.ID, log)
 		return res, err
 	}
 
@@ -159,10 +180,17 @@ func (h *ChildHarness) Run(ctx context.Context, req engine.AgentRequest) (engine
 	if err != nil {
 		if ctx.Err() != nil {
 			h.interrupt(info.ID, req.Dir)
+			h.cancelChildSubagentNotification(req.Dir, info.ID, log)
 			return res, childContextError(ctx)
 		}
+		h.cancelChildSubagentNotification(req.Dir, info.ID, log)
 		return res, err
 	}
+	// A finished child session queues a synthetic <background-result>
+	// notification in the parent inbox and can wake the parent model. Remove
+	// only the notification belonging to this Alurai child so the parent chat
+	// transcript stays clean while the child remains visible as a subagent.
+	h.cancelChildSubagentNotification(req.Dir, info.ID, log)
 
 	msgs, err := h.listMessages(ctx, req.Dir, info.ID)
 	if err != nil {
@@ -555,4 +583,156 @@ func firstLine(s string) string {
 		}
 	}
 	return ""
+}
+
+func (h *ChildHarness) effectiveInboxCleanupTimeout() time.Duration {
+	if h.inboxCleanupTimeout > 0 {
+		return h.inboxCleanupTimeout
+	}
+	return defaultInboxCleanupTimeout
+}
+
+func (h *ChildHarness) effectiveInboxCleanupInterval() time.Duration {
+	if h.inboxCleanupInterval > 0 {
+		return h.inboxCleanupInterval
+	}
+	return defaultInboxCleanupInterval
+}
+
+type childInboxItem struct {
+	ID      string `json:"id"`
+	Type    string `json:"type"`
+	Payload struct {
+		Metadata json.RawMessage `json:"metadata"`
+	} `json:"payload"`
+}
+
+func (i childInboxItem) belongsToChild(childID string) bool {
+	if i.Type != "synthetic" || childID == "" || len(i.Payload.Metadata) == 0 {
+		return false
+	}
+	var meta struct {
+		Source  string `json:"source"`
+		ChildID string `json:"childID"`
+	}
+	if err := json.Unmarshal(i.Payload.Metadata, &meta); err != nil {
+		return false
+	}
+	return meta.Source == "subagent" && meta.ChildID == childID
+}
+
+func isSafeInboxItemID(id string) bool {
+	if id == "" || len(id) > 256 || id == "." || id == ".." {
+		return false
+	}
+	for i := 0; i < len(id); i++ {
+		c := id[i]
+		switch {
+		case c >= 'a' && c <= 'z',
+			c >= 'A' && c <= 'Z',
+			c >= '0' && c <= '9',
+			c == '_', c == '-', c == '.', c == ':':
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// cancelChildSubagentNotification removes the synthetic subagent completion
+// notification for childID from the parent session inbox. It is strictly
+// best-effort: failures are logged without payloads and never affect the run
+// result. The bounded retry handles the small race between a child reaching a
+// terminal outcome and OpenCode enqueueing its parent notification.
+func (h *ChildHarness) cancelChildSubagentNotification(dir, childID string, log *slog.Logger) {
+	if h.ParentSession == "" || childID == "" {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), h.effectiveInboxCleanupTimeout())
+	defer cancel()
+	interval := h.effectiveInboxCleanupInterval()
+	cleanupLog := log.With(
+		slog.String("child_session_id", childID),
+		slog.String("parent_session_id", h.ParentSession),
+	)
+
+	for {
+		items, err := h.listChildInbox(ctx, dir, h.ParentSession)
+		if err != nil {
+			if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+				cleanupLog.Debug("subagent notification cleanup timed out")
+				return
+			}
+			if isPermanentChildAPIError(err) {
+				cleanupLog.Debug("subagent notification cleanup unavailable",
+					slog.String("error", engine.ErrorForLog(err)))
+				return
+			}
+			cleanupLog.Warn("subagent notification cleanup list failed",
+				slog.String("error", engine.ErrorForLog(err)))
+			return
+		}
+
+		attempted := false
+		cancelled := false
+		for _, item := range items {
+			if !item.belongsToChild(childID) {
+				continue
+			}
+			if !isSafeInboxItemID(item.ID) {
+				continue
+			}
+			attempted = true
+			if err := h.deleteChildInboxItem(ctx, dir, h.ParentSession, item.ID); err != nil {
+				if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+					cleanupLog.Debug("subagent notification cleanup timed out")
+					return
+				}
+				if isPermanentChildAPIError(err) {
+					// Already delivered or no longer pending (404/409): a no-op.
+					cleanupLog.Debug("subagent notification no longer pending",
+						slog.String("error", engine.ErrorForLog(err)))
+					continue
+				}
+				cleanupLog.Warn("subagent notification cleanup delete failed",
+					slog.String("error", engine.ErrorForLog(err)))
+				return
+			}
+			cancelled = true
+		}
+		if cancelled {
+			cleanupLog.Debug("subagent notification cancelled")
+			return
+		}
+		if attempted {
+			return
+		}
+		if err := sleepWithContext(ctx, interval); err != nil {
+			cleanupLog.Debug("subagent notification not found")
+			return
+		}
+	}
+}
+
+func (h *ChildHarness) listChildInbox(ctx context.Context, dir, sessionID string) ([]childInboxItem, error) {
+	raw, err := h.apiRaw(ctx, dir, "get", "/api/session/"+sessionID+"/inbox", nil)
+	if err != nil {
+		return nil, err
+	}
+	raw = bytes.TrimSpace(raw)
+	if len(raw) == 0 || bytes.Equal(raw, []byte("null")) {
+		return nil, nil
+	}
+	var page struct {
+		Data []childInboxItem `json:"data"`
+	}
+	if err := json.Unmarshal(raw, &page); err != nil {
+		return nil, fmt.Errorf("decode session inbox: %w", err)
+	}
+	return page.Data, nil
+}
+
+func (h *ChildHarness) deleteChildInboxItem(ctx context.Context, dir, sessionID, itemID string) error {
+	_, err := h.apiRaw(ctx, dir, "delete", "/api/session/"+sessionID+"/inbox/"+itemID, nil)
+	return err
 }

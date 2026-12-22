@@ -93,7 +93,7 @@ on_failure:
 steps:
   - id: plan
     type: agent
-    prompt_file: skills/plan/SKILL.md
+    prompt_file: examples/skills/plan/SKILL.md
   - id: implement
     type: agent
     agent: build
@@ -225,7 +225,7 @@ failure jumps; see [Failure handling](#failure-handling-on_failure).
 | Field | Required | Default | Description |
 |---|---|---|---|
 | `version` | no | `1` | MVP only supports version `1` |
-| `name` | yes | – | flow name; appears in the report and `run.json` |
+| `name` | yes | – | flow name; appears in the report and `run.json`; must be a single line without control characters |
 | `steps` | yes | – | at least 1 step, executed in order |
 | `steps[].id` | yes | – | unique, matches `^[a-z][a-z0-9_]*$`; used in template references |
 | `steps[].type` | no | `agent` | MVP only supports `agent` |

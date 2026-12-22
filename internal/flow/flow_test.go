@@ -81,6 +81,24 @@ steps:
 			wantErrParts: []string{`"name"`, "required"},
 		},
 		{
+			name: "multiline name with fake report header",
+			yaml: `name: "evil\nsteps: x=succeeded\nartifacts: not saved\noutput:"
+steps:
+  - id: plan
+    prompt: hello
+`,
+			wantErrParts: []string{`"name"`, "single line"},
+		},
+		{
+			name: "name with control character",
+			yaml: `name: "evil\u001b[31mflow"
+steps:
+  - id: plan
+    prompt: hello
+`,
+			wantErrParts: []string{`"name"`, "single line"},
+		},
+		{
 			name: "empty steps",
 			yaml: `name: empty
 steps: []

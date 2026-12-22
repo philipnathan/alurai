@@ -14,7 +14,7 @@ func TestCompleteExampleDemonstratesBoundedRouteAndLoop(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadFile: %v", err)
 	}
-	if err := flow.Validate(f, "."); err != nil {
+	if err := flow.Validate(f, ".."); err != nil {
 		t.Fatalf("Validate: %v", err)
 	}
 	var implement *flow.Step

@@ -16,7 +16,7 @@ func TestExampleFlowsValidateOffline(t *testing.T) {
 			if err != nil {
 				t.Fatalf("LoadFile(%s): %v", name, err)
 			}
-			if err := flow.Validate(f, "."); err != nil {
+			if err := flow.Validate(f, ".."); err != nil {
 				t.Fatalf("Validate(%s): %v", name, err)
 			}
 		})
@@ -28,7 +28,7 @@ func TestCompleteExampleUsesValidatedJSONOutput(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadFile: %v", err)
 	}
-	if err := flow.Validate(data, "."); err != nil {
+	if err := flow.Validate(data, ".."); err != nil {
 		t.Fatalf("Validate: %v", err)
 	}
 	var review, report *flow.Step
@@ -53,7 +53,7 @@ func TestCompleteExampleUsesPromptFileAndFailurePolicies(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadFile: %v", err)
 	}
-	if err := flow.Validate(f, "."); err != nil {
+	if err := flow.Validate(f, ".."); err != nil {
 		t.Fatalf("Validate: %v", err)
 	}
 	var plan, implement, security *flow.Step
@@ -67,10 +67,10 @@ func TestCompleteExampleUsesPromptFileAndFailurePolicies(t *testing.T) {
 			security = &f.Steps[i]
 		}
 	}
-	if plan == nil || plan.PromptFile != "skills/plan/SKILL.md" || plan.Prompt != "" {
+	if plan == nil || plan.PromptFile != "examples/skills/plan/SKILL.md" || plan.Prompt != "" {
 		t.Fatalf("plan step must demonstrate prompt_file: %+v", plan)
 	}
-	tmpl, err := plan.PromptTemplate(".")
+	tmpl, err := plan.PromptTemplate("..")
 	if err != nil {
 		t.Fatalf("plan PromptTemplate: %v", err)
 	}

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"regexp"
 	"strings"
+	"unicode"
 
 	"alurai/internal/outputjson"
 )
@@ -39,6 +40,9 @@ func Validate(f *Flow, projectRoot string) error {
 	}
 	if strings.TrimSpace(f.Name) == "" {
 		return errors.New(`field "name" is required`)
+	}
+	if hasUnsafeNameRune(f.Name) {
+		return errors.New(`field "name" must be a single line without control characters`)
 	}
 	if len(f.Steps) == 0 {
 		return errors.New("flow must have at least 1 step")
@@ -184,6 +188,21 @@ func validateStepPromptSource(s *Step, idx int) error {
 		return stepErrorf(idx, s.ID, "prompt is required (or set prompt_file)")
 	}
 	return nil
+}
+
+func hasUnsafeNameRune(name string) bool {
+	for _, r := range name {
+		if r == '\r' || r == '\n' || r == '\u2028' || r == '\u2029' {
+			return true
+		}
+		if unicode.IsControl(r) {
+			return true
+		}
+		if (r >= '\u202a' && r <= '\u202e') || (r >= '\u2066' && r <= '\u2069') {
+			return true
+		}
+	}
+	return false
 }
 
 func stepErrorf(index int, id, format string, args ...any) error {

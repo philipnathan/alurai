@@ -18,7 +18,14 @@
   panel and runs with the same OpenCode permission system as any other session;
   use the same `allow`/`deny` configuration for tools inside steps. The plugin
   process needs `alurai` on `PATH` (or `ALURAI_BIN`) and `opencode` on `PATH`
-  for `opencode api`.
+  for `opencode api`. The child harness cancels each Alurai child's pending
+  `<background-result kind="subagent">` notification from the parent inbox
+  using the same local OpenCode credentials (`GET`/`DELETE` inbox endpoints);
+  it only removes items whose structured metadata matches that exact Alurai
+  child session and never touches other subagents or user inbox items. The
+  plugin also registers a fail-open context-hook fallback scoped to verified
+  active Alurai child IDs. Chat output shows the final step's Markdown plus
+  safe metadata; raw report/stdout/stderr and `exit_code: 0` are not displayed.
 - In terminal mode `--archived` keeps per-step sessions out of prominent session
   lists while recording `session_id` in `run.json` when artifacts are saved. In
   `/run-flow` child-session mode, sessions are intentionally visible as
@@ -221,11 +228,16 @@ If `/run-flow` reports that `alurai` or the `alurai_run` tool is missing:
 | `/run-flow -flow ...` / `--flow ...` is treated as literal input / default flow runs | The installed OpenCode plugin is older and does not parse flow flags. After upgrading the `alurai` binary, run `alurai install-command -force` (or `-global -force`) and reload OpenCode. Also remember flow flags are only recognized as leading flags; after input or `--` they are literal input. |
 | `/run-flow` says `alurai` missing / plugin tool to run error | The OpenCode plugin process cannot find the binary. Start OpenCode from a shell where `command -v alurai` succeeds or set `ALURAI_BIN=/absolute/path/to/alurai` before starting OpenCode |
 | `/run-flow` replies about `alurai_run` tool missing | The plugin `plugins/alurai.ts` is not loaded. Confirm it exists in global/project `.opencode/plugins/`, run `opencode reload`, or reload OpenCode |
-| `/run-flow` replies without running the flow | The current agent must call `alurai_run` once after the plugin's hidden prompt; retry, or use `alurai run` from the terminal for a guaranteed trigger |
+| `/run-flow` replies without running the flow | The current agent must call `alurai_run` once after the hidden instruction injected into the normal `/run-flow ...` chat prompt; retry, or use `alurai run` from the terminal for a guaranteed trigger |
+| `/run-flow` shows notice rows or no normal user chat bubble | The installed plugin is older and still submits synthetic notices. Upgrade the binary, run `alurai install-command -force` (or `-global -force`) so the embedded plugin uses a regular `session.prompt` user message, and reload OpenCode |
 | `alurai_run` says `no pending /run-flow invocation for this session` | The agent called the tool without a bound `/run-flow` command, after the 10-minute pending expiry, or after a previous call already consumed it. Start the request with `/run-flow` again |
 | Subagent steps do not appear in the panel | Check the plugin is installed and that the flow ran with `-parent-session`; inspect the report (or `run.json` step `session_id` when `--save-output` was used) and `GET /api/session?parentID=<chat-session>` |
 | `/run-flow --flow` fails with `--flow requires a non-empty path` | The chat command requires a value (`--flow <path>` or `--flow=<path>`); the error is reported before any model turn or run. Paths with spaces in chat are not supported reliably; use the terminal |
 | `--flow` fails on an older `alurai` binary (`flag provided but not defined: -flow`) | Upgrade the `alurai` binary before installing the new plugin, then run `alurai install-command -force` and reload OpenCode |
+| Chat still shows raw report fields, `exit_code: 0`, or `<background-result kind="subagent">` after upgrading | The installed plugin or `alurai` binary is older/mismatched. Upgrade both, run `alurai install-command -force` (or `-global -force`) so the embedded plugin matches, and reload OpenCode (`opencode reload` / `/reload`). Old plugin + new binary skips chat formatting; new plugin + old binary skips inbox cleanup. If a pending notification already arrived before cleanup, it may remain in stored transcript history; the scoped context hook still prevents the model from replying to verified Alurai notifications (child IDs are retained for 10 minutes after the run) |
+| Chat failure only shows a generic safe error category | This is intentional: raw harness/stderr/error text is not echoed to chat to avoid leaking prompts/files/field values. Rerun with `--save-output` and inspect the `Detail:` path (`.alurai/runs/<run-id>/alurai.log.jsonl`) or use terminal `alurai run` for full safe diagnostics |
+| Chat shows `Alurai: <step> (i/N)` progress but not per-step tokens | `/run-flow` never streams child tokens or intermediate step outputs into the parent chat; it shows the normal tool running state, reports step progress as tool progress metadata, and lists every step in the Subagents panel (`Alurai: <step-id>`) |
+| Canceling `alurai_run` stops the flow but leaves no final assistant sentence | OpenCode interrupts the parent turn when you cancel the tool; the canceled status is stored once as the tool result and the child session is interrupted with no retry or `on_failure` jump. The chat session can be used again immediately |
 
 ### Install, CLI usage, and flow files
 

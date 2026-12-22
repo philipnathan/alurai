@@ -3,8 +3,10 @@
 Artifacts are **opt-in**: pass `-save-output` to `alurai run` (or a leading
 `--save-output` to `/run-flow`). By default (`-save-output=false`) a run writes
 nothing under `.alurai/runs/`: it still validates, executes every step, and
-prints the report with the final output (in chat, the agent replies with it),
-but no `run.json`, logs, prompts, or outputs are saved to the project.
+prints the deterministic terminal report with the final output; in chat,
+`/run-flow` shows the last step's output as Markdown plus compact metadata
+(status, flow, run ID, steps, artifacts), but no `run.json`, logs, prompts, or
+outputs are saved to the project.
 
 Each saved run creates `.alurai/runs/<run-id>/` under the `-dir` project root
 (`run-id = YYYYMMDDTHHMMSSZ-<8 random hex>` UTC):
@@ -23,8 +25,13 @@ Each saved run creates `.alurai/runs/<run-id>/` under the `-dir` project root
 
 Without `-save-output`, Alurai does not create `.alurai/runs/` or any run files
 and keeps the run state only in memory for the duration of the process (the
-final output still goes to stdout/chat). `run_id` and the report shape stay the
-same, except the artifacts line reads `artifacts: not saved`.
+final output still goes to stdout/chat). `run_id` and the terminal report shape
+stay the same, except the artifacts line reads `artifacts: not saved`. In chat,
+a successful run shows `Artifacts: not saved` under the last step's Markdown
+output; a failed run shows the same plus a fixed safe error category instead of
+raw stdout/stderr. With `--save-output`, the chat failure result shows the saved
+`.alurai/runs/<run-id>/` path and a `Detail:` line pointing to
+`alurai.log.jsonl`; the files written and their formats are unchanged.
 
 Saved runs are kept until you delete them; Alurai has no retention policy or
 automatic cleanup.
