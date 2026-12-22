@@ -78,12 +78,16 @@ Reload OpenCode (`opencode reload` or `/reload`), then in chat in your project:
 /run-flow shopping cart feature
 ```
 
-`/run-flow` appears as a normal user chat message, then the assistant replies
-with a normal Markdown chat message: the last step's output is the main rendered
-content, followed by compact metadata (status, flow, run ID, steps, state,
-artifacts). Progress appears through the tool running state and the Subagents
-panel (`Alurai: <step-id>`); failures show a safe summary instead of raw
-report/stderr output. Continue an unfinished run in chat with
+`/run-flow` appears as a normal user chat message; its hidden instruction asks
+the agent to call `alurai_run` once without arguments (the plugin binds input,
+flow, flags, and resume state). Native OpenCode subagent completion
+notifications remain enabled and each step stays visible in the Subagents panel
+(`Alurai: <step-id>`), so OpenCode may show a completion notice, background
+result, or additional parent turn. The assistant replies with a normal Markdown
+chat message: the last step's output is the main rendered content, followed by
+compact metadata (status, flow, run ID, steps, state, artifacts). Progress
+appears through the tool running state; failures show a safe summary instead of
+raw report/stderr output. Continue an unfinished run in chat with
 `/run-flow --resume` or `/run-flow --resume=<run-id>`. See
 [Use Alurai in OpenCode chat](docs/04-using-in-opencode.md).
 

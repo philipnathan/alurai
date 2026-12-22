@@ -131,13 +131,7 @@ func cmdRun(args []string, stdout, stderr io.Writer) int {
 
 	var adapter engine.Harness
 	if parentSession != "" {
-		childHarness := opencode.NewChildSessions(bin, parentSession)
-		if os.Getenv(opencode.ChildSessionEventsEnv) == "1" {
-			childHarness.OnChildSession = func(sessionID string) {
-				_, _ = fmt.Fprintf(stderr, "alurai-child-session: %s\n", sessionID)
-			}
-		}
-		adapter = childHarness
+		adapter = opencode.NewChildSessions(bin, parentSession)
 	} else {
 		adapter = opencode.New(bin)
 	}

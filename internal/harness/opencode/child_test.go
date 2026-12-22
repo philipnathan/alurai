@@ -1,11 +1,9 @@
 package opencode
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
-	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -13,7 +11,6 @@ import (
 	"time"
 
 	"alurai/internal/engine"
-	"alurai/internal/logging"
 )
 
 const fakeChildAPIScript = `#!/bin/sh
@@ -36,6 +33,11 @@ case "$method $path" in
     printf '%s\n' '{"data":{"id":"ses_child_1","parentID":"ses_parent","outcome":""}}'
     ;;
   "post /api/session/ses_child_1/prompt")
+    if [ -n "$FAKE_CHILD_PROMPT_ERROR" ]; then
+      printf 'HTTP %s Error\n' "$FAKE_CHILD_PROMPT_ERROR" >&2
+      printf 'SENTINEL_PROMPT_ERROR_QA\n' >&2
+      exit 1
+    fi
     printf '%s' "$data" > "$FAKE_CHILD_PROMPT"
     printf '%s\n' '{"data":{}}'
     ;;
@@ -67,42 +69,6 @@ case "$method $path" in
     fi
     printf '{"data":{"id":"ses_child_1","parentID":"ses_parent","outcome":"%s"}}\n' "${FAKE_CHILD_OUTCOME:-succeeded}"
     ;;
-  "get /api/session/ses_parent/inbox")
-    if [ -n "$FAKE_CHILD_INBOX_ERROR" ]; then
-      printf 'HTTP %s Error\n' "$FAKE_CHILD_INBOX_ERROR" >&2
-      printf 'SENTINEL_INBOX_ERROR_QA\n' >&2
-      exit 1
-    fi
-    if [ -n "$FAKE_CHILD_INBOX_BAD_JSON" ]; then
-      printf '{"data": [SENTINEL_INBOX_PAYLOAD_QA'
-      exit 0
-    fi
-    n=0
-    if [ -f "$FAKE_CHILD_INBOX_POLLS" ]; then n=$(cat "$FAKE_CHILD_INBOX_POLLS"); fi
-    n=$((n+1))
-    printf '%s' "$n" > "$FAKE_CHILD_INBOX_POLLS"
-    if [ -n "$FAKE_CHILD_INBOX_DELAY" ] && [ "$n" -le "$FAKE_CHILD_INBOX_DELAY" ]; then
-      printf '%s\n' '{"data":[]}'
-      exit 0
-    fi
-    if [ -f "$FAKE_CHILD_INBOX" ]; then
-      printf '{"data":'; cat "$FAKE_CHILD_INBOX"; printf '}\n'
-    else
-      printf '%s\n' '{"data":[]}'
-    fi
-    ;;
-  "delete /api/session/ses_parent/inbox/"*)
-    if [ -n "$FAKE_CHILD_INBOX_DELETE_ERROR" ]; then
-      printf 'HTTP %s Error\n' "$FAKE_CHILD_INBOX_DELETE_ERROR" >&2
-      printf 'SENTINEL_INBOX_DELETE_QA\n' >&2
-      exit 1
-    fi
-    id="${path#/api/session/ses_parent/inbox/}"
-    if [ -n "$FAKE_CHILD_INBOX_DELETED" ]; then
-      printf '%s\n' "$id" >> "$FAKE_CHILD_INBOX_DELETED"
-    fi
-    printf '%s\n' '{}'
-    ;;
   "get /api/session/ses_child_1/message?type=idle&order=desc&limit=1")
     printf '{"data":'; cat "$FAKE_CHILD_IDLE_MESSAGES"; printf ',"cursor":{"next":null}}\n'
     ;;
@@ -124,17 +90,14 @@ esac
 `
 
 type childFixture struct {
-	script       string
-	logPath      string
-	create       string
-	prompt       string
-	msgPath      string
-	p2Path       string
-	idlePath     string
-	polls        string
-	inbox        string
-	inboxDeleted string
-	inboxPolls   string
+	script   string
+	logPath  string
+	create   string
+	prompt   string
+	msgPath  string
+	p2Path   string
+	idlePath string
+	polls    string
 }
 
 func setupFakeChildAPI(t *testing.T, outcome string) childFixture {
@@ -145,17 +108,14 @@ func setupFakeChildAPI(t *testing.T, outcome string) childFixture {
 		t.Fatal(err)
 	}
 	fx := childFixture{
-		script:       script,
-		logPath:      filepath.Join(dir, "calls.log"),
-		create:       filepath.Join(dir, "create.json"),
-		prompt:       filepath.Join(dir, "prompt.json"),
-		msgPath:      filepath.Join(dir, "messages.json"),
-		p2Path:       filepath.Join(dir, "messages-p2.json"),
-		idlePath:     filepath.Join(dir, "idle-messages.json"),
-		polls:        filepath.Join(dir, "polls.count"),
-		inbox:        filepath.Join(dir, "inbox.json"),
-		inboxDeleted: filepath.Join(dir, "inbox-deleted.log"),
-		inboxPolls:   filepath.Join(dir, "inbox-polls.count"),
+		script:   script,
+		logPath:  filepath.Join(dir, "calls.log"),
+		create:   filepath.Join(dir, "create.json"),
+		prompt:   filepath.Join(dir, "prompt.json"),
+		msgPath:  filepath.Join(dir, "messages.json"),
+		p2Path:   filepath.Join(dir, "messages-p2.json"),
+		idlePath: filepath.Join(dir, "idle-messages.json"),
+		polls:    filepath.Join(dir, "polls.count"),
 	}
 
 	messages := `[
@@ -181,9 +141,6 @@ func setupFakeChildAPI(t *testing.T, outcome string) childFixture {
 	t.Setenv("FAKE_CHILD_MESSAGES_P2", fx.p2Path)
 	t.Setenv("FAKE_CHILD_IDLE_MESSAGES", fx.idlePath)
 	t.Setenv("FAKE_CHILD_OUTCOME", outcome)
-	t.Setenv("FAKE_CHILD_INBOX", fx.inbox)
-	t.Setenv("FAKE_CHILD_INBOX_DELETED", fx.inboxDeleted)
-	t.Setenv("FAKE_CHILD_INBOX_POLLS", fx.inboxPolls)
 	t.Setenv("OPENCODE_API_SERVER", "http://127.0.0.1:9999")
 	return fx
 }
@@ -192,9 +149,21 @@ func newTestChildHarness(script string) *ChildHarness {
 	h := NewChildSessions(script, "ses_parent")
 	h.PollInterval = time.Millisecond
 	h.MaxPollInterval = 3 * time.Millisecond
-	h.inboxCleanupTimeout = 100 * time.Millisecond
-	h.inboxCleanupInterval = 10 * time.Millisecond
 	return h
+}
+
+func assertNoInboxRequests(t *testing.T, logPath string) {
+	t.Helper()
+	data, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatalf("read child api call log: %v", err)
+	}
+	callLog := string(data)
+	for _, forbidden := range []string{"/" + "inbox", "delete "} {
+		if strings.Contains(callLog, forbidden) {
+			t.Errorf("child harness must not call the parent inbox (%q):\n%s", forbidden, callLog)
+		}
+	}
 }
 
 func TestChildHarnessRun(t *testing.T) {
@@ -276,6 +245,7 @@ func TestChildHarnessRun(t *testing.T) {
 			t.Errorf("call log does not contain %q:\n%s", want, callLog)
 		}
 	}
+	assertNoInboxRequests(t, fx.logPath)
 }
 
 func TestChildHarnessPollsUntilOutcome(t *testing.T) {
@@ -317,6 +287,7 @@ func TestChildHarnessRetriesTransientPollErrors(t *testing.T) {
 	if _, err := os.Stat(interrupt); err == nil {
 		t.Errorf("transient poll errors must not interrupt the child session")
 	}
+	assertNoInboxRequests(t, fx.logPath)
 }
 
 func TestChildHarnessPermanentPollErrorFails(t *testing.T) {
@@ -338,6 +309,7 @@ func TestChildHarnessPermanentPollErrorFails(t *testing.T) {
 	if _, statErr := os.Stat(os.Getenv("FAKE_CHILD_INTERRUPT")); statErr == nil {
 		t.Errorf("404 must not call interrupt")
 	}
+	assertNoInboxRequests(t, fx.logPath)
 }
 
 func TestChildHarnessPaginatesMessages(t *testing.T) {
@@ -416,6 +388,7 @@ func TestChildHarnessFailedOutcome(t *testing.T) {
 	if res.Output == "" {
 		t.Errorf("failure result should still include collected output")
 	}
+	assertNoInboxRequests(t, fx.logPath)
 }
 
 func TestChildHarnessRequiresParentSession(t *testing.T) {
@@ -460,6 +433,7 @@ func TestChildHarnessCancellationInterruptsChild(t *testing.T) {
 	if _, statErr := os.Stat(interrupt); statErr != nil {
 		t.Errorf("child session was not interrupted: %v", statErr)
 	}
+	assertNoInboxRequests(t, fx.logPath)
 }
 
 func TestChildHarnessTimeoutInterruptsChild(t *testing.T) {
@@ -479,6 +453,122 @@ func TestChildHarnessTimeoutInterruptsChild(t *testing.T) {
 	if _, statErr := os.Stat(interrupt); statErr != nil {
 		t.Errorf("timed-out child session was not interrupted: %v", statErr)
 	}
+	assertNoInboxRequests(t, fx.logPath)
+}
+
+func TestChildHarnessNoInboxRequests(t *testing.T) {
+	t.Run("success", func(t *testing.T) {
+		fx := setupFakeChildAPI(t, "succeeded")
+		h := newTestChildHarness(fx.script)
+		res, err := h.Run(context.Background(), engine.AgentRequest{Dir: t.TempDir(), Prompt: "hello"})
+		if err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+		if res.ExitCode != 0 || res.Output != "first part\nfinal answer" || res.ToolErrors != 1 {
+			t.Errorf("result = %+v", res)
+		}
+		assertNoInboxRequests(t, fx.logPath)
+	})
+
+	t.Run("prompt error", func(t *testing.T) {
+		fx := setupFakeChildAPI(t, "succeeded")
+		t.Setenv("FAKE_CHILD_PROMPT_ERROR", "500")
+		h := newTestChildHarness(fx.script)
+		_, err := h.Run(context.Background(), engine.AgentRequest{Dir: t.TempDir(), Prompt: "hello"})
+		if err == nil {
+			t.Fatal("prompt HTTP error must fail the run")
+		}
+		if !strings.Contains(err.Error(), "HTTP 500 Error") {
+			t.Errorf("error = %v, want HTTP 500 detail", err)
+		}
+		if _, statErr := os.Stat(os.Getenv("FAKE_CHILD_INTERRUPT")); statErr == nil {
+			t.Errorf("prompt error must not interrupt the child session")
+		}
+		assertNoInboxRequests(t, fx.logPath)
+	})
+
+	t.Run("permanent poll error", func(t *testing.T) {
+		fx := setupFakeChildAPI(t, "succeeded")
+		t.Setenv("FAKE_CHILD_404", "1")
+		h := newTestChildHarness(fx.script)
+		_, err := h.Run(context.Background(), engine.AgentRequest{Dir: t.TempDir(), Prompt: "hello"})
+		if err == nil || !strings.Contains(err.Error(), "HTTP 404 Not Found") {
+			t.Fatalf("error = %v, want HTTP 404 detail", err)
+		}
+		assertNoInboxRequests(t, fx.logPath)
+	})
+
+	t.Run("transient poll error recovers", func(t *testing.T) {
+		fx := setupFakeChildAPI(t, "succeeded")
+		t.Setenv("FAKE_CHILD_FAIL_POLLS", "2")
+		t.Setenv("FAKE_CHILD_RUNNING_POLLS", "3")
+		h := newTestChildHarness(fx.script)
+		res, err := h.Run(context.Background(), engine.AgentRequest{Dir: t.TempDir(), Prompt: "hello"})
+		if err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+		if res.ExitCode != 0 {
+			t.Errorf("result = %+v", res)
+		}
+		assertNoInboxRequests(t, fx.logPath)
+	})
+
+	t.Run("timeout", func(t *testing.T) {
+		fx := setupFakeChildAPI(t, "succeeded")
+		t.Setenv("FAKE_CHILD_RUNNING_POLLS", "100000")
+		interrupt := filepath.Join(t.TempDir(), "interrupted")
+		t.Setenv("FAKE_CHILD_INTERRUPT", interrupt)
+		h := newTestChildHarness(fx.script)
+		ctx, cancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
+		defer cancel()
+		_, err := h.Run(ctx, engine.AgentRequest{Dir: t.TempDir(), Prompt: "hello"})
+		if !errors.Is(err, engine.ErrTimeout) {
+			t.Fatalf("error = %v, want engine.ErrTimeout", err)
+		}
+		if _, statErr := os.Stat(interrupt); statErr != nil {
+			t.Errorf("timed-out child session was not interrupted: %v", statErr)
+		}
+		assertNoInboxRequests(t, fx.logPath)
+	})
+
+	t.Run("cancel", func(t *testing.T) {
+		fx := setupFakeChildAPI(t, "succeeded")
+		t.Setenv("FAKE_CHILD_RUNNING_POLLS", "100000")
+		interrupt := filepath.Join(t.TempDir(), "interrupted")
+		t.Setenv("FAKE_CHILD_INTERRUPT", interrupt)
+		h := newTestChildHarness(fx.script)
+		h.PollInterval = 5 * time.Millisecond
+		h.MaxPollInterval = 10 * time.Millisecond
+		ctx, cancel := context.WithCancel(context.Background())
+		go func() {
+			for i := 0; i < 200; i++ {
+				if _, err := os.Stat(fx.polls); err == nil {
+					cancel()
+					return
+				}
+				time.Sleep(5 * time.Millisecond)
+			}
+			cancel()
+		}()
+		_, err := h.Run(ctx, engine.AgentRequest{Dir: t.TempDir(), Prompt: "hello"})
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("error = %v, want context.Canceled", err)
+		}
+		if _, statErr := os.Stat(interrupt); statErr != nil {
+			t.Errorf("child session was not interrupted: %v", statErr)
+		}
+		assertNoInboxRequests(t, fx.logPath)
+	})
+
+	t.Run("failed outcome", func(t *testing.T) {
+		fx := setupFakeChildAPI(t, "failed")
+		h := newTestChildHarness(fx.script)
+		_, err := h.Run(context.Background(), engine.AgentRequest{Dir: t.TempDir(), Prompt: "hello"})
+		if err == nil || !strings.Contains(err.Error(), `outcome "failed"`) {
+			t.Fatalf("error = %v, want failed outcome", err)
+		}
+		assertNoInboxRequests(t, fx.logPath)
+	})
 }
 
 func TestParseModelRef(t *testing.T) {
@@ -515,248 +605,5 @@ func TestParseModelRef(t *testing.T) {
 		if len(got) != len(tc.want) {
 			t.Errorf("parseModelRef(%q) = %v, want %v", tc.in, got, tc.want)
 		}
-	}
-}
-
-func writeInboxFile(t *testing.T, path, content string) {
-	t.Helper()
-	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
-		t.Fatal(err)
-	}
-}
-
-func TestChildHarnessCancelsOnlyOwnSubagentNotification(t *testing.T) {
-	fx := setupFakeChildAPI(t, "succeeded")
-	writeInboxFile(t, fx.inbox, `[
-  {"id":"inb_own_1","type":"synthetic","payload":{"text":"<background-result kind=\"subagent\">SENTINEL_INBOX_QA</background-result>","metadata":{"source":"subagent","childID":"ses_child_1","agent":"build","state":"completed"}}},
-  {"id":"inb_own_2","type":"synthetic","payload":{"metadata":{"source":"subagent","childID":"ses_child_1","agent":"build","state":"completed"}}},
-  {"id":"inb_other_child","type":"synthetic","payload":{"metadata":{"source":"subagent","childID":"ses_child_other"}}},
-  {"id":"inb_user","type":"user","payload":{"metadata":{"source":"subagent","childID":"ses_child_1"}}},
-  {"id":"inb_other_source","type":"synthetic","payload":{"metadata":{"source":"automation","childID":"ses_child_1"}}},
-  {"id":"inb_no_meta","type":"synthetic","payload":{"text":"hello"}}
-]`)
-	h := newTestChildHarness(fx.script)
-	var childIDs []string
-	h.OnChildSession = func(id string) { childIDs = append(childIDs, id) }
-
-	res, err := h.Run(context.Background(), engine.AgentRequest{Dir: t.TempDir(), Prompt: "hello", Title: "Alurai: spec"})
-	if err != nil {
-		t.Fatalf("Run: %v", err)
-	}
-	if res.Output != "first part\nfinal answer" || res.ExitCode != 0 || res.ToolErrors != 1 {
-		t.Errorf("result changed by cleanup: %+v", res)
-	}
-	if len(childIDs) != 1 || childIDs[0] != "ses_child_1" {
-		t.Errorf("OnChildSession = %v, want [ses_child_1]", childIDs)
-	}
-	deleted, err := os.ReadFile(fx.inboxDeleted)
-	if err != nil {
-		t.Fatalf("read deleted inbox ids: %v", err)
-	}
-	if got := string(deleted); got != "inb_own_1\ninb_own_2\n" {
-		t.Errorf("deleted inbox items = %q, want only the two matching child items", got)
-	}
-	calls, _ := os.ReadFile(fx.logPath)
-	callLog := string(calls)
-	if strings.Contains(callLog, "delete /api/session/ses_parent/inbox/inb_other_child") ||
-		strings.Contains(callLog, "delete /api/session/ses_parent/inbox/inb_user") ||
-		strings.Contains(callLog, "delete /api/session/ses_parent/inbox/inb_other_source") ||
-		strings.Contains(callLog, "delete /api/session/ses_parent/inbox/inb_no_meta") {
-		t.Errorf("cleanup deleted an unrelated inbox item:\n%s", callLog)
-	}
-	if !strings.Contains(callLog, "get /api/session/ses_parent/inbox") {
-		t.Errorf("inbox list was not called:\n%s", callLog)
-	}
-	var create map[string]any
-	data, _ := os.ReadFile(fx.create)
-	_ = json.Unmarshal(data, &create)
-	if create["parentID"] != "ses_parent" || create["title"] != "Alurai: spec" {
-		t.Errorf("create body changed: %v", create)
-	}
-}
-
-func TestChildHarnessCleanupRetriesDelayedNotification(t *testing.T) {
-	fx := setupFakeChildAPI(t, "succeeded")
-	writeInboxFile(t, fx.inbox, `[
-  {"id":"inb_delayed","type":"synthetic","payload":{"metadata":{"source":"subagent","childID":"ses_child_1"}}}
-]`)
-	t.Setenv("FAKE_CHILD_INBOX_DELAY", "3")
-	h := newTestChildHarness(fx.script)
-	h.inboxCleanupTimeout = 500 * time.Millisecond
-	h.inboxCleanupInterval = 10 * time.Millisecond
-
-	res, err := h.Run(context.Background(), engine.AgentRequest{Dir: t.TempDir(), Prompt: "hello"})
-	if err != nil {
-		t.Fatalf("Run: %v", err)
-	}
-	if res.ExitCode != 0 || res.Output != "first part\nfinal answer" {
-		t.Errorf("result = %+v", res)
-	}
-	deleted, err := os.ReadFile(fx.inboxDeleted)
-	if err != nil {
-		t.Fatalf("delayed notification was not cancelled: %v", err)
-	}
-	if string(deleted) != "inb_delayed\n" {
-		t.Errorf("deleted = %q", deleted)
-	}
-	calls, _ := os.ReadFile(fx.logPath)
-	if got := strings.Count(string(calls), "get /api/session/ses_parent/inbox"); got != 4 {
-		t.Errorf("inbox GET count = %d, want 4 (3 empty + 1 with item)\n%s", got, calls)
-	}
-}
-
-func TestChildHarnessCleanupIsBoundedWhenNotificationNeverArrives(t *testing.T) {
-	fx := setupFakeChildAPI(t, "succeeded")
-	writeInboxFile(t, fx.inbox, `[
-  {"id":"inb_never","type":"synthetic","payload":{"metadata":{"source":"subagent","childID":"ses_child_1"}}}
-]`)
-	t.Setenv("FAKE_CHILD_INBOX_DELAY", "100000")
-	h := newTestChildHarness(fx.script)
-	h.inboxCleanupTimeout = 80 * time.Millisecond
-	h.inboxCleanupInterval = 10 * time.Millisecond
-
-	start := time.Now()
-	res, err := h.Run(context.Background(), engine.AgentRequest{Dir: t.TempDir(), Prompt: "hello"})
-	if err != nil {
-		t.Fatalf("Run: %v", err)
-	}
-	if res.ExitCode != 0 || res.Output != "first part\nfinal answer" {
-		t.Errorf("result = %+v", res)
-	}
-	if elapsed := time.Since(start); elapsed > time.Second {
-		t.Errorf("bounded cleanup took too long: %s", elapsed)
-	}
-	if _, err := os.Stat(fx.inboxDeleted); err == nil {
-		t.Errorf("unexpected inbox delete")
-	}
-	calls, _ := os.ReadFile(fx.logPath)
-	gets := strings.Count(string(calls), "get /api/session/ses_parent/inbox")
-	if gets < 1 || gets > 20 {
-		t.Errorf("inbox GET count = %d, want bounded 1..20\n%s", gets, calls)
-	}
-}
-
-func TestChildHarnessCleanupFailuresDoNotFailRunAndLogSafely(t *testing.T) {
-	cases := []struct {
-		name      string
-		env       map[string]string
-		inboxItem string
-		wantLog   string
-	}{
-		{
-			name:    "inbox HTTP error",
-			env:     map[string]string{"FAKE_CHILD_INBOX_ERROR": "500"},
-			wantLog: "cleanup list failed",
-		},
-		{
-			name:    "inbox 404 no-op",
-			env:     map[string]string{"FAKE_CHILD_INBOX_ERROR": "404"},
-			wantLog: "cleanup unavailable",
-		},
-		{
-			name:    "inbox malformed JSON",
-			env:     map[string]string{"FAKE_CHILD_INBOX_BAD_JSON": "1"},
-			wantLog: "cleanup list failed",
-		},
-		{
-			name:      "delete HTTP error",
-			inboxItem: `[{"id":"inb_own","type":"synthetic","payload":{"text":"SENTINEL_INBOX_PAYLOAD_QA","metadata":{"source":"subagent","childID":"ses_child_1"}}}]`,
-			env:       map[string]string{"FAKE_CHILD_INBOX_DELETE_ERROR": "500"},
-			wantLog:   "cleanup delete failed",
-		},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			fx := setupFakeChildAPI(t, "succeeded")
-			if tc.inboxItem != "" {
-				writeInboxFile(t, fx.inbox, tc.inboxItem)
-			}
-			for k, v := range tc.env {
-				t.Setenv(k, v)
-			}
-			h := newTestChildHarness(fx.script)
-			var logBuf bytes.Buffer
-			ctx := logging.WithLogger(context.Background(), logging.NewJSONLogger(&logBuf, slog.LevelDebug))
-
-			start := time.Now()
-			res, err := h.Run(ctx, engine.AgentRequest{Dir: t.TempDir(), Prompt: "hello"})
-			if err != nil {
-				t.Fatalf("Run must ignore cleanup failure: %v", err)
-			}
-			if res.ExitCode != 0 || res.Output != "first part\nfinal answer" {
-				t.Errorf("result = %+v", res)
-			}
-			if elapsed := time.Since(start); elapsed > time.Second {
-				t.Errorf("cleanup failure took too long: %s", elapsed)
-			}
-			logs := logBuf.String()
-			if !strings.Contains(logs, tc.wantLog) {
-				t.Errorf("log missing %q:\n%s", tc.wantLog, logs)
-			}
-			for _, sentinel := range []string{"SENTINEL_INBOX_ERROR_QA", "SENTINEL_INBOX_DELETE_QA", "SENTINEL_INBOX_PAYLOAD_QA"} {
-				if strings.Contains(logs, sentinel) {
-					t.Errorf("log leaked %q:\n%s", sentinel, logs)
-				}
-			}
-		})
-	}
-}
-
-func TestChildHarnessCleanupSkipsUnsafeInboxIDs(t *testing.T) {
-	fx := setupFakeChildAPI(t, "succeeded")
-	writeInboxFile(t, fx.inbox, `[
-  {"id":"bad/id?x=1","type":"synthetic","payload":{"metadata":{"source":"subagent","childID":"ses_child_1"}}},
-  {"id":"..","type":"synthetic","payload":{"metadata":{"source":"subagent","childID":"ses_child_1"}}}
-]`)
-	h := newTestChildHarness(fx.script)
-
-	res, err := h.Run(context.Background(), engine.AgentRequest{Dir: t.TempDir(), Prompt: "hello"})
-	if err != nil {
-		t.Fatalf("Run: %v", err)
-	}
-	if res.ExitCode != 0 {
-		t.Errorf("result = %+v", res)
-	}
-	calls, _ := os.ReadFile(fx.logPath)
-	if strings.Contains(string(calls), "delete /api/session/ses_parent/inbox/") {
-		t.Errorf("unsafe inbox id was used in DELETE path:\n%s", calls)
-	}
-}
-
-func TestChildHarnessCancellationCleansNotification(t *testing.T) {
-	fx := setupFakeChildAPI(t, "succeeded")
-	t.Setenv("FAKE_CHILD_RUNNING_POLLS", "100000")
-	interrupt := filepath.Join(t.TempDir(), "interrupted")
-	t.Setenv("FAKE_CHILD_INTERRUPT", interrupt)
-	writeInboxFile(t, fx.inbox, `[
-  {"id":"inb_cancel","type":"synthetic","payload":{"metadata":{"source":"subagent","childID":"ses_child_1"}}}
-]`)
-
-	h := newTestChildHarness(fx.script)
-	ctx, cancel := context.WithCancel(context.Background())
-	go func() {
-		for i := 0; i < 200; i++ {
-			if _, err := os.Stat(fx.polls); err == nil {
-				cancel()
-				return
-			}
-			time.Sleep(5 * time.Millisecond)
-		}
-		cancel()
-	}()
-
-	_, err := h.Run(ctx, engine.AgentRequest{Dir: t.TempDir(), Prompt: "hello"})
-	if !errors.Is(err, context.Canceled) {
-		t.Fatalf("error = %v, want context.Canceled", err)
-	}
-	if _, statErr := os.Stat(interrupt); statErr != nil {
-		t.Errorf("child session was not interrupted: %v", statErr)
-	}
-	deleted, readErr := os.ReadFile(fx.inboxDeleted)
-	if readErr != nil {
-		t.Fatalf("cancellation did not clean subagent notification: %v", readErr)
-	}
-	if string(deleted) != "inb_cancel\n" {
-		t.Errorf("deleted = %q", deleted)
 	}
 }

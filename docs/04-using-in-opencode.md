@@ -29,9 +29,10 @@ Global installation writes (a project-local install uses
 Each `/run-flow` command stores a pending request keyed by the chat session
 (10-minute expiry): either a `run` request (`input`, optional `flow`,
 `save_output`) or a `resume` request (optional explicit `run-id`,
-`save_output`). The `alurai_run` tool consumes that request once and ignores
-the arguments supplied by the model (including any `flow` field the model might
-invent).
+`save_output`). The `alurai_run` tool schema declares no properties, so the
+agent calls it without arguments; the tool consumes that request once and
+ignores any arguments supplied by the model (including any `flow` field the
+model might invent).
 
 For a `run` request the plugin spawns `alurai run -parent-session
 <chat-session-id> -dir .` (plus `-flow <path>` only when `--flow` was given,
@@ -113,12 +114,12 @@ in the same project from this chat session:
   With `--resume=<run-id>` the selected run must belong to this project and
   chat session and be resumable (not succeeded, not locked by an active
   process); otherwise it fails with a clear error.
-- The pre-check is read-only and runs before the pending invocation, synthetic
+- The pre-check is read-only and runs before the pending invocation, hidden
   instruction, or harness. After it succeeds, the agent calls `alurai_run`
-  once; the plugin ignores model arguments and resumes the bound run with
-  `-parent-session <chat-session> -dir .` (plus `-save-output` and the explicit
-  run ID when present). Cancellation uses the same interrupt path without a
-  retry.
+  once without arguments; the plugin ignores model arguments and resumes the
+  bound run with `-parent-session <chat-session> -dir .` (plus `-save-output`
+  and the explicit run ID when present). Cancellation uses the same interrupt
+  path without a retry.
 - The resumed run uses its saved `flow.yaml` snapshot (validated offline
   against the project directory), not the latest flow file; `prompt_file` and
   `.File` references are re-read for new attempts. Succeeded steps are not
@@ -191,15 +192,17 @@ the CLI flags documented in [CLI reference](07-cli-reference.md):
    **regular user chat prompt** (`ctx.session.prompt`). The chat column
    therefore shows the exact command the user typed (`/run-flow ...`) as a
    normal user message, just like any other chat turn. The hidden instruction
-   that tells the current agent to call the plugin tool `alurai_run` once is
-   stored in message metadata and injected into the outgoing model context by
-   the plugin's scoped context hook; it is never rendered in the chat bubble.
-   The parsed run request (`input`, optional `flow`, `save_output`) or resume
-   request (optional explicit `run-id`, `save_output`) is stored as a pending
-   invocation for that session (10-minute expiry), not left to the model to
-   forward.
-3. The current agent calls `alurai_run`; the tool consumes the pending
-   invocation once, ignoring model-supplied arguments. For a `run` request it
+   asks the current agent to call the plugin tool `alurai_run` once without
+   arguments. It is generic and contains no user input, flow path, save flag,
+   or resume run ID; it is stored in message metadata and injected into the
+   outgoing model context by the plugin's scoped context hook, and is never
+   rendered in the chat bubble. The parsed run request (`input`, optional
+   `flow`, `save_output`) or resume request (optional explicit `run-id`,
+   `save_output`) is stored as a pending invocation for that session
+   (10-minute expiry), not left to the model to forward.
+3. The current agent calls `alurai_run` without arguments (its schema declares
+   no properties); the tool consumes the pending invocation once, ignoring any
+   model-supplied arguments. For a `run` request it
    spawns `alurai run -parent-session <chat-session> -dir .` (plus `-flow <path>`
    when selected and `-save-output` when requested) and passes non-empty input
    as a separate `-input` argument. For a `resume` request it spawns `alurai
@@ -221,12 +224,12 @@ the CLI flags documented in [CLI reference](07-cli-reference.md):
      until `outcome` is terminal (transient poll errors are retried; the
      experimental `/wait` endpoint is not used),
    - after each child reaches a terminal outcome (or is interrupted on
-     cancel/timeout), best-effort removes that child's pending synthetic
-     `<background-result kind="subagent">` notification from the parent session
-     inbox via `GET /api/session/{parent}/inbox` and a scoped
-     `DELETE /api/session/{parent}/inbox/{id}` (matched by structured metadata
-     `source=subagent` + `childID`), so finishing a child does not add raw
-     subagent-result blocks or extra assistant turns to the main chat transcript,
+     cancel/timeout), leave OpenCode's native `<background-result
+     kind="subagent">` notification untouched: the harness does not call the
+     parent session inbox or delete/filter notifications. OpenCode can show the
+     native subagent completion notification (checkmark) in the main chat and
+     may add background-result content or additional parent turns; each step
+     still remains visible in the Subagents panel,
    - fetch every page of `GET /api/session/{id}/message` (following
      `cursor.next`), extract assistant text and tool errors, then continue to
      the next step. Step failure follows the flow's effective `on_failure`
@@ -239,9 +242,10 @@ the CLI flags documented in [CLI reference](07-cli-reference.md):
    `Alurai: <step-id>`. Progress metadata contains only step IDs/indices and
    never includes input/prompt/output. The plugin does not create synthetic
    chat notices; the user sees a normal user message, a normal tool call, and a
-   normal assistant Markdown reply. The plugin parses Alurai's deterministic
-   report and returns a clean Markdown result for the current agent to relay
-   verbatim:
+   normal assistant Markdown reply (plus any native OpenCode subagent
+   notifications as described in step 4). The plugin parses Alurai's
+   deterministic report and returns a clean Markdown result for the current
+   agent to relay verbatim:
    - success: the **last step's output** is the main Markdown content
      (rendered normally: headings, lists, code blocks, Unicode), followed by a
      `---` separator and compact metadata (`Status`, `Flow`, `Run ID`, `Steps`,
@@ -258,14 +262,15 @@ the CLI flags documented in [CLI reference](07-cli-reference.md):
      result when OpenCode interrupts the tool/turn) without retry,
      `on_failure` jump, or raw output; the parent turn may end as
      `interrupted`, and the session remains usable for the next command.
-   If a pending subagent notification cannot be removed by the inbox cleanup
-   (for example a version/API mismatch or a race), a scoped context-hook
-   fallback hides only notifications whose structured metadata matches a
-   verified Alurai child session from the parent model context. It never
-   matches by title or message text. Verified child IDs are retained for a
-   bounded 10-minute window after the run ends so a notification delivered on
-   the model turn after `alurai_run` returns is still filtered; after that TTL
-   the state is pruned.
+   Alurai does not remove or filter native subagent notifications: the Go child
+   harness makes no parent-inbox requests, and the plugin's fail-open context
+   hook only injects the hidden instruction into the latest relevant user turn
+   (skipping messages with source `subagent`, `shell`, or `codemode` and
+   internal progress notices) and filters only Alurai's own internal progress
+   notices. Native OpenCode completion notifications (checkmark),
+   `<background-result kind="subagent">` messages, and any resulting additional
+   parent turns are expected native behavior; each step remains in the
+   Subagents panel.
 6. Core run state is always saved under `<project>/.alurai/runs/<run-id>/`
    (`run.json`, `flow.yaml` snapshot, successful step output files, lock), so
    `--resume` can continue an unfinished run even if the original run did not
@@ -285,12 +290,14 @@ the CLI flags documented in [CLI reference](07-cli-reference.md):
   so long web-research steps are not cut off by the shell tool's foreground
   limit. Child completion is detected by polling the session; canceling the
   tool interrupts the running child session.
-- `/run-flow` depends on the current agent calling `alurai_run` once in response
-  to the hidden instruction injected into the normal `/run-flow ...` user
-  prompt; the parsed `input`, `flow`, `save_output`, or resume run ID are bound
-  by the plugin and cannot be changed by the model's tool arguments.
-  The pending binding expires after 10 minutes if the tool is never called. For
-  guaranteed unattended execution (scripts/CI), use terminal `alurai run`.
+- `/run-flow` depends on the current agent calling `alurai_run` once without
+  arguments in response to the hidden instruction injected into the normal
+  `/run-flow ...` user prompt. The hidden instruction is generic (no input,
+  flow path, save flag, or run ID), and the parsed `input`, `flow`,
+  `save_output`, or resume run ID are bound by the plugin and cannot be changed
+  by any model tool arguments. The pending binding expires after 10 minutes if
+  the tool is never called. For guaranteed unattended execution (scripts/CI),
+  use terminal `alurai run`.
 - The plugin binds the **flow path** you selected, not a snapshot of its
   contents. If the file changes between `/run-flow` and the tool executing (for
   example a model with write permission edits it), the new contents run. Treat
@@ -325,18 +332,17 @@ the CLI flags documented in [CLI reference](07-cli-reference.md):
   specific example project.
 - Native child sessions still have the chat session as parent and remain
   visible in the **Subagents** panel; each step runs in its own child session.
-  Alurai's child harness cancels only that child's own pending
-  `<background-result kind="subagent">` notification from the parent inbox, and
-  the plugin's context-hook fallback covers the model context for verified
-  Alurai child IDs (retained for 10 minutes after the run so delayed
-  notifications are also filtered). Other subagents and user messages are never
-  matched.
+  Alurai does not remove, cancel, or filter native OpenCode
+  `<background-result kind="subagent">` notifications: the child harness makes
+  no parent-inbox requests, and the plugin's context hook only injects the
+  hidden instruction into the latest relevant user turn and filters Alurai's
+  own progress notices. OpenCode may therefore display a native subagent
+  completion notification (checkmark), include background-result content in the
+  parent context, or trigger an additional parent chat turn. This is native
+  OpenCode behavior; each step still remains visible in the Subagents panel.
   The actual flow work happens in those child sessions; the parent chat agent
   only invokes `alurai_run`, relays the formatted Markdown result verbatim, and
-  stays on its own agent. Cleanup is best-effort: an OpenCode version whose
-  inbox API differs, or a notification already delivered before cleanup, may
-  still exist in stored transcript history; upgrade the binary and plugin,
-  run `alurai install-command -force`, and reload OpenCode.
+  stays on its own agent.
 - Chat display is deterministic and does not add a summarizing LLM call. Only
   the last step's output is shown as the main content (intermediate step
   outputs are not dumped into chat), and output is kept verbatim. If that
@@ -355,14 +361,13 @@ the CLI flags documented in [CLI reference](07-cli-reference.md):
   new tools or permissions for the parent model.
 - The plugin must be installed and loaded; `alurai` must be visible to
   OpenCode's plugin process (`PATH` or `ALURAI_BIN`) and `opencode` must be
-  visible for `opencode api`. Do not combine old plugin versions with new
-  chat/inbox behavior: after upgrading, run `alurai install-command -force`
-  (or `-global -force`) and reload OpenCode. A new plugin with an old `alurai`
-  binary still formats/progresses but cannot clean up subagent inbox
-  notifications; an old plugin with a new binary still gets inbox cleanup but
-  may show the raw report. Progress is surfaced through the normal tool running
-  state, safe `context.progress` metadata, and the Subagents panel; Alurai does
-  not stream child tokens into the main chat column.
+  visible for `opencode api`. Install/upgrade the binary and plugin together:
+  after upgrading, run `alurai install-command -force` (or `-global -force`)
+  and reload OpenCode. An old plugin with a new binary may still request tool
+  arguments or filter subagent notifications; a new plugin with an old binary
+  still uses the old child-harness behavior. Progress is surfaced through the
+  normal tool running state, safe `context.progress` metadata, and the Subagents
+  panel; Alurai does not stream child tokens into the main chat column.
 - If `/run-flow` does not appear, or reports that `alurai`, `opencode`, or the
   `alurai_run` tool is missing, see
   [Troubleshooting](08-permissions-and-troubleshooting.md#troubleshooting).

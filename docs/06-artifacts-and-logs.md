@@ -9,6 +9,14 @@ events, stderr, and `alurai.log.jsonl` — are opt-in: pass `-save-output` to
 With `-save-output` the current run's core state is extended with the full
 artifact set, for every attempt.
 
+Chat mode (`/run-flow`) uses the same core state and artifact layout;
+child-session messages are collected into `NN_<id>.events.ndjson` when full
+artifacts are enabled, and the child session ID is stored as `session_id` in
+`run.json`. Native OpenCode subagent notifications (`<background-result
+kind="subagent">`) are OpenCode chat behavior, not Alurai artifacts: Alurai
+does not remove or filter them (OpenCode may show a completion notice or
+additional parent turn), and they are not written under `.alurai/runs/`.
+
 Each run gets `.alurai/runs/<run-id>/` under the `-dir` project root
 (`run-id = YYYYMMDDTHHMMSSZ-<8 random hex>` UTC):
 

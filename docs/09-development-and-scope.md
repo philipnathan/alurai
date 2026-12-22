@@ -53,34 +53,41 @@ a deterministic final report, `alurai install-command`, and the `/run-flow`
 OpenCode integration
 (plugin-registered `/run-flow` command and `alurai_run` tool, native child
 sessions for each step, no extra agent, clean Markdown chat result with compact
-safe metadata, safe failure/cancel status, and scoped inbox-notification
-cleanup). In child-session mode, completion is detected by polling the session
-outcome and all message pages are collected. The plugin submits `/run-flow` as
-a regular user chat prompt via `ctx.session.prompt` (so the chat column shows
-the typed command as a normal user message), stores the hidden instruction in
-message metadata, and injects it only into outgoing model requests through its
-scoped context hook; it creates no synthetic chat notices. It parses Alurai's
-deterministic report (fail-closed grammar; last step output verbatim; metadata
-and failure categories sanitized; no summarizing LLM call, no raw stdout/stderr
-or `exit_code: 0` in chat), reports step lines from stderr through safe
-`context.progress` metadata and the Subagents panel, and registers a fail-open
-context hook scoped to child session IDs from the internal
-`ALURAI_PLUGIN_CHILD_EVENTS=1` stderr event lane (not set for terminal runs,
-leaving terminal stderr unchanged). The Go child harness best-effort cancels
-each Alurai child's own pending `<background-result kind="subagent">` inbox
-notification via the public `opencode api` inbox endpoints and never fails a
-run when cleanup/list APIs are unavailable; the plugin hook is only a fallback
-for verified child IDs, which are retained for a bounded 10-minute TTL after a
-run ends so notifications delivered on the next model turn are still filtered.
-Terminal stdout/artifacts/log contracts and the engine/flow/store packages are
-unchanged by chat formatting. Verified manually on OpenCode v2.6.5 and v2.6.6:
-first-run normal user prompt and clean Markdown reply, repeated/multi-step/long
-output, failure with and without `--save-output`, cancellation interrupting the
-active child without retry, and `--flow`/`--save-output`/`--`/preflight
-behavior. On v2.6.5 a canceled tool result is stored once and the parent turn
-ends as `interrupted` without an extra assistant turn; a completed child's
-inbox notification has structured metadata `source=subagent` + `childID` and
-can be removed with the scoped `DELETE /api/session/<parent>/inbox/<id>` call.
+safe metadata, safe failure/cancel status). In child-session mode, completion
+is detected by polling the session outcome and all message pages are collected.
+The plugin submits `/run-flow` as a regular user chat prompt via
+`ctx.session.prompt` (so the chat column shows the typed command as a normal
+user message), stores the hidden instruction in message metadata, and injects
+it only into outgoing model requests through its scoped context hook; it
+creates no synthetic chat notices. The hidden instruction for run and resume
+is generic and contains no user input, flow path, save flag, or resume run ID;
+the `alurai_run` tool schema declares no properties (`properties: {}`,
+`additionalProperties: false`) so the agent calls it without arguments, and the
+tool executes only the plugin-bound pending invocation while ignoring
+model-supplied arguments. It parses Alurai's deterministic report (fail-closed
+grammar; last step output verbatim; metadata and failure categories sanitized;
+no summarizing LLM call, no raw stdout/stderr or `exit_code: 0` in chat) and
+reports step lines from stderr through safe `context.progress` metadata and the
+Subagents panel. The plugin's fail-open context hook injects the hidden
+instruction only into the latest relevant user turn (skipping messages with
+source `subagent`, `shell`, or `codemode` and internal progress notices) and
+filters only Alurai's own internal progress notices; it does not remove or
+filter native `<background-result kind="subagent">` notifications. The Go
+child harness does not call parent-inbox endpoints and does not clean up or
+hide subagent notifications, so OpenCode may display native subagent
+completion notifications (checkmark), background-result content, or additional
+parent turns while each step remains visible in the Subagents panel. Terminal
+stdout/artifacts/log contracts and the engine/flow/store packages are unchanged
+by chat formatting. Earlier chat integration behavior was verified manually on
+OpenCode v2.6.5 and v2.6.6: first-run normal user prompt and clean Markdown
+reply, repeated/multi-step/long output, failure with and without
+`--save-output`, cancellation interrupting the active child without retry, and
+`--flow`/`--save-output`/`--`/preflight behavior. On v2.6.5 a canceled tool
+result is stored once and the parent turn ends as `interrupted` without an
+extra assistant turn. The restored native subagent notifications and the
+argument-free `alurai_run` tool call are covered by offline plugin/embed tests;
+UI-level rendering and possible extra parent turns still need manual
+observation after `alurai install-command -force` and reloading OpenCode.
 
 The validated JSON output subset is intentionally small: only `format: json`,
 root `object` (default), non-empty primitive `properties` (`string`, `number`,

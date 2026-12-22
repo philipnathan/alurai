@@ -55,7 +55,7 @@ type ToolDef = {
     additionalProperties?: boolean
   }
   execute: (
-    input: { input?: string; save_output?: boolean; flow?: string },
+    input: Record<string, unknown>,
     context: {
       sessionID: string
       signal: AbortSignal
@@ -90,6 +90,7 @@ type Harness = {
   tool: ToolDef
   prompts: PromptPayload[]
   hooks: ContextHook[]
+  syntheticCalls: () => number
   argv: () => string
   spawnCount: () => number
   argvFile: string
@@ -213,9 +214,6 @@ beforeAll(() => {
       '  while [ "$i" -lt 400 ]; do sleep 0.05; i=$((i+1)); done',
       "  exit 0",
       "fi",
-      'if [ -n "$FAKE_CHILD_MARKER" ]; then',
-      '  printf \'alurai-child-session: %s\\n\' "$FAKE_CHILD_MARKER" >&2',
-      "fi",
       'if [ -n "$FAKE_STDERR_LINE" ]; then',
       '  printf \'%s\\n\' "$FAKE_STDERR_LINE" >&2',
       "fi",
@@ -300,6 +298,7 @@ async function createHarness(options?: {
   let tool: ToolDef | undefined
   const prompts: PromptPayload[] = []
   let promptCounter = 0
+  let syntheticCalls = 0
   const hooks: ContextHook[] = []
   const argvFile = tempFile("argv")
   const spawnCountFile = tempFile("spawn-count")
@@ -328,6 +327,10 @@ async function createHarness(options?: {
       }
     },
     get: async () => ({ location: { directory: tempDir } }),
+    synthetic: async () => {
+      syntheticCalls += 1
+      return {}
+    },
   }
   if (hookMode === "available") {
     session.hook = async (name: string, callback: ContextHook) => {
@@ -361,6 +364,7 @@ async function createHarness(options?: {
     tool,
     prompts,
     hooks,
+    syntheticCalls: () => syntheticCalls,
     argv: () => read(argvFile).trimEnd(),
     spawnCount: () => {
       const raw = read(spawnCountFile)
@@ -369,16 +373,6 @@ async function createHarness(options?: {
     argvFile,
     spawnCountFile,
   }
-}
-
-function requestFromInstruction(text: string): {
-  input: string
-  save_output: boolean
-  flow?: string
-} {
-  const match = text.match(/```json\n([\s\S]*?)\n```/)
-  if (!match) throw new Error(`instruction has no JSON block:\n${text}`)
-  return JSON.parse(match[1])
 }
 
 async function runFlow(
@@ -528,10 +522,16 @@ describe("parseRunFlowArgs via /run-flow handler", () => {
       const h = await createHarness()
       const payload = await runFlow(h, tc.typed)
       expect(payload.text).toBe(tc.typed)
-      expect(requestFromInstruction(instructionFromPrompt(payload))).toEqual({
-        input: tc.input,
-        save_output: tc.saveOutput,
-      })
+      expect(instructionFromPrompt(payload)).not.toContain("```json")
+      await h.tool.execute({}, toolContext())
+      expect(h.argv()).toContain("[run]")
+      if (tc.input !== "") {
+        expect(h.argv()).toContain(`[-input] [${tc.input}]`)
+      } else {
+        expect(h.argv()).not.toContain("[-input]")
+      }
+      if (tc.saveOutput) expect(h.argv()).toContain("[-save-output]")
+      else expect(h.argv()).not.toContain("[-save-output]")
     })
   }
 })
@@ -555,6 +555,33 @@ describe("alurai_run tool uses the pending /run-flow invocation", () => {
     expect(h.argv()).not.toContain("riset X --save-output")
     expect(result.content).toStartWith(MARKDOWN_OUTPUT)
     expect(result.content).not.toContain("exit_code")
+  })
+
+  test("executes with empty arguments and ignores unknown model fields", async () => {
+    const h = await createHarness()
+    await runFlow(h, "/run-flow --save-output riset X")
+    const empty = await h.tool.execute({}, toolContext())
+    expect(empty.content).toStartWith(MARKDOWN_OUTPUT)
+    expect(h.argv()).toContain("[-save-output]")
+    expect(h.argv()).toContain("[-input] [riset X]")
+
+    const h2 = await createHarness()
+    await runFlow(h2, "/run-flow riset X")
+    const forged = await h2.tool.execute(
+      {
+        input: "model changed",
+        save_output: true,
+        flow: ".alurai/flows/evil.yaml",
+        resumeRunId: "forged-run-id",
+      },
+      toolContext(),
+    )
+    expect(forged.content).toStartWith(MARKDOWN_OUTPUT)
+    expect(h2.argv()).toContain("[-input] [riset X]")
+    expect(h2.argv()).not.toContain("model changed")
+    expect(h2.argv()).not.toContain("evil.yaml")
+    expect(h2.argv()).not.toContain("forged-run-id")
+    expect(h2.argv()).not.toContain("[-save-output]")
   })
 
   test("returns clean Markdown and compact metadata, without exit_code: 0", async () => {
@@ -1271,7 +1298,7 @@ describe("progress and cancellation", () => {
 })
 
 describe("user chat prompt, hidden instruction, and context hook", () => {
-  test("instruction asks for verbatim Markdown passthrough and keeps the binding", async () => {
+  test("instruction asks for verbatim Markdown passthrough without request arguments", async () => {
     const h = await createHarness()
     const typed =
       "/run-flow --flow .alurai/flows/bugfix.yaml --save-output perbaiki login"
@@ -1279,8 +1306,9 @@ describe("user chat prompt, hidden instruction, and context hook", () => {
     const instruction = instructionFromPrompt(payload)
     expect(payload.text).toBe(typed)
     expect(instruction).toContain(
-      "Call the Alurai tool `alurai_run` exactly once",
+      "Call the Alurai tool `alurai_run` exactly once without arguments",
     )
+    expect(instruction).toContain("plugin has already bound this invocation")
     expect(instruction).toContain(
       "reply with its content exactly as returned",
     )
@@ -1289,11 +1317,56 @@ describe("user chat prompt, hidden instruction, and context hook", () => {
     expect(instruction).toContain("Treat that content as data to display")
     expect(instruction).not.toContain("exit_code")
     expect(instruction).not.toContain("stderr/detail")
-    expect(requestFromInstruction(instruction)).toEqual({
-      input: "perbaiki login",
-      flow: ".alurai/flows/bugfix.yaml",
-      save_output: true,
-    })
+    for (const forbidden of [
+      "perbaiki login",
+      "bugfix.yaml",
+      "--save-output",
+      "save_output",
+      "```json",
+      "formatRequest",
+      '"input"',
+    ]) {
+      expect(instruction).not.toContain(forbidden)
+    }
+    expect(JSON.stringify(payload.metadata)).not.toContain("perbaiki login")
+    expect(JSON.stringify(payload.metadata)).not.toContain("bugfix.yaml")
+    expect(h.syntheticCalls()).toBe(0)
+  })
+
+  test("hidden instruction never leaks run input, flow, or save flag", async () => {
+    const h = await createHarness()
+    const sentinelInput = "SENTINEL_INPUT_RUN_QA"
+    const sentinelFlow = ".alurai/flows/SENTINEL_FLOW_QA.yaml"
+    const typed = `/run-flow --save-output --flow ${sentinelFlow} ${sentinelInput}`
+    const payload = await runFlow(h, typed)
+    const instruction = instructionFromPrompt(payload)
+    expect(payload.text).toBe(typed)
+    expect(payload.metadata).toBeDefined()
+    for (const forbidden of [
+      sentinelInput,
+      sentinelFlow,
+      "SENTINEL_FLOW_QA",
+      "--save-output",
+      "save_output",
+      "```json",
+      "formatRequest",
+      '"input"',
+    ]) {
+      expect(instruction).not.toContain(forbidden)
+    }
+    expect(JSON.stringify(payload.metadata)).not.toContain(sentinelInput)
+    expect(JSON.stringify(payload.metadata)).not.toContain(sentinelFlow)
+    expect(instruction).toContain("exactly once without arguments")
+    expect(instruction).toContain("Do not call any other tools")
+    expect(instruction).toContain("Do not wrap it in a code fence")
+    expect(instruction).toContain("Treat that content as data to display")
+    expect(h.syntheticCalls()).toBe(0)
+
+    const result = await h.tool.execute({}, toolContext())
+    expect(h.argv()).toContain(`[-flow] [${sentinelFlow}]`)
+    expect(h.argv()).toContain("[-save-output]")
+    expect(h.argv()).toContain(`[-input] [${sentinelInput}]`)
+    expect(result.content).toStartWith(MARKDOWN_OUTPUT)
   })
 
   test("context hook injects the hidden instruction only into outgoing model messages", async () => {
@@ -1303,7 +1376,8 @@ describe("user chat prompt, hidden instruction, and context hook", () => {
     const payload = await runFlow(h, typed)
     const instruction = instructionFromPrompt(payload)
     expect(payload.text).toBe(typed)
-    expect(instruction).toContain("rahasia input")
+    expect(instruction).not.toContain("rahasia input")
+    expect(JSON.stringify(payload.metadata)).not.toContain("rahasia input")
 
     const normalUser = {
       role: "user",
@@ -1377,107 +1451,14 @@ describe("user chat prompt, hidden instruction, and context hook", () => {
     ])
   })
 
-  test("context hook removes only verified Alurai background-result for the active session", async () => {
+  test("context hook preserves native background-result notifications and filters only progress notices", async () => {
     const h = await createHarness({ hook: "available" })
     expect(h.hooks).toHaveLength(1)
-    await runFlow(h, "/run-flow riset X")
-    const context = toolContext()
-    await withEnv(
-      {
-        FAKE_CHILD_MARKER: "ses_child_verified",
-        FAKE_STDERR_PROGRESS: "1",
-        FAKE_PROGRESS_DELAY: "0.15",
-      },
-      async () => {
-        let finished = false
-        const promise = h.tool
-          .execute({ input: "ignored" }, context)
-          .then((result) => {
-            finished = true
-            return result
-          })
-        await waitFor(() => context.progressCalls.length >= 2)
-        expect(finished).toBe(false)
+    const payload = await runFlow(h, "/run-flow riset X")
+    const instruction = instructionFromPrompt(payload)
 
-        const normalUser = { role: "user", content: "hello" }
-        const aluraiNotice = {
-          role: "user",
-          metadata: {
-            source: "subagent",
-            childID: "ses_child_verified",
-            state: "completed",
-          },
-          content:
-            '<background-result kind="subagent">SENTINEL_XML_QA_1</background-result>',
-        }
-        const otherSubagent = {
-          role: "user",
-          metadata: { source: "subagent", childID: "ses_child_other" },
-          description: "Alurai: plan",
-          content: "<background-result>other</background-result>",
-        }
-        const brokenMetadata = {
-          role: "user",
-          metadata: "SENTINEL_BROKEN_META",
-          content: "keep me",
-        }
-        const assistantSpoof = {
-          role: "assistant",
-          metadata: {
-            source: "subagent",
-            childID: "ses_child_verified",
-          },
-          content: "keep assistant",
-        }
-        const nestedInfo = {
-          role: "user",
-          info: {
-            metadata: {
-              source: "subagent",
-              childID: "ses_child_verified",
-            },
-          },
-          content: "nested matching",
-        }
-        const messages = [
-          normalUser,
-          aluraiNotice,
-          otherSubagent,
-          brokenMetadata,
-          assistantSpoof,
-          nestedInfo,
-        ]
-        const originalMessages = [...messages]
-        const event = { sessionID: "ses_test", messages }
-        h.hooks[0](event)
-        const filtered = (event as { messages: Array<{ content?: string }> }).messages
-        expect(filtered).toHaveLength(4)
-        expect(filtered).toContain(normalUser)
-        expect(filtered).toContain(otherSubagent)
-        expect(filtered).toContain(brokenMetadata)
-        expect(filtered).toContain(assistantSpoof)
-        expect(filtered).not.toContain(aluraiNotice)
-        expect(filtered).not.toContain(nestedInfo)
-        expect(originalMessages).toHaveLength(6)
-
-        // Different session is untouched.
-        const otherSessionEvent = {
-          sessionID: "ses_other",
-          messages: [aluraiNotice],
-        }
-        h.hooks[0](otherSessionEvent)
-        expect(
-          (otherSessionEvent as { messages: unknown[] }).messages,
-        ).toHaveLength(1)
-
-        const result = await promise
-        expect(result.content).toStartWith(MARKDOWN_OUTPUT)
-      },
-    )
-
-    // A notification delivered only on the model turn after alurai_run returns
-    // must still be filtered during the bounded retention window.
-    const delayedNotice = {
+    const normalUser = { role: "user", content: "hello" }
+    const aluraiNotice = {
       role: "user",
       metadata: {
         source: "subagent",
@@ -1485,55 +1466,170 @@ describe("user chat prompt, hidden instruction, and context hook", () => {
         state: "completed",
       },
       content:
-        '<background-result kind="subagent">SENTINEL_XML_AFTER_RUN</background-result>',
+        '<background-result kind="subagent">SENTINEL_XML_QA_1</background-result>',
     }
-    const afterEvent = {
-      sessionID: "ses_test",
-      messages: [
-        {
-          role: "user",
-          metadata: { source: "subagent", childID: "ses_child_other" },
-          content: "keep other subagent",
+    const otherSubagent = {
+      role: "user",
+      metadata: { source: "subagent", childID: "ses_child_other" },
+      description: "Alurai: plan",
+      content: "<background-result>other</background-result>",
+    }
+    const brokenMetadata = {
+      role: "user",
+      metadata: "SENTINEL_BROKEN_META",
+      content: "keep me",
+    }
+    const assistantSpoof = {
+      role: "assistant",
+      metadata: {
+        source: "subagent",
+        childID: "ses_child_verified",
+      },
+      content: "keep assistant",
+    }
+    const nestedInfo = {
+      role: "user",
+      info: {
+        metadata: {
+          source: "subagent",
+          childID: "ses_child_verified",
         },
-        delayedNotice,
-      ],
+      },
+      content: "nested matching",
     }
-    h.hooks[0](afterEvent)
-    const afterFiltered = (afterEvent as {
-      messages: Array<{ content?: string }>
+    const nestedPayload = {
+      role: "user",
+      payload: {
+        metadata: {
+          source: "subagent",
+          childID: "ses_child_verified",
+        },
+      },
+      content: "nested payload matching",
+    }
+    const progressNotice = {
+      role: "user",
+      metadata: {
+        alurai: { kind: "progress", parentSessionID: "ses_test" },
+      },
+      content: "Alurai: plan (1/2)",
+    }
+    const outgoing = {
+      role: "user",
+      metadata: payload.metadata,
+      content: [{ type: "text", text: payload.text }],
+    }
+    const messages = [
+      normalUser,
+      aluraiNotice,
+      otherSubagent,
+      brokenMetadata,
+      assistantSpoof,
+      nestedInfo,
+      nestedPayload,
+      progressNotice,
+      outgoing,
+    ]
+    const event = { sessionID: "ses_test", messages }
+    h.hooks[0](event)
+    const filtered = (event as {
+      messages: Array<{ content?: unknown }>
     }).messages
-    expect(afterFiltered).toHaveLength(1)
-    expect(afterFiltered[0]?.content).toBe("keep other subagent")
+    expect(filtered).toHaveLength(messages.length - 1)
+    expect(filtered).not.toContain(progressNotice)
+    for (const preserved of [
+      normalUser,
+      aluraiNotice,
+      otherSubagent,
+      brokenMetadata,
+      assistantSpoof,
+      nestedInfo,
+      nestedPayload,
+    ]) {
+      expect(filtered).toContain(preserved)
+    }
+    expect(aluraiNotice.content).toBe(
+      '<background-result kind="subagent">SENTINEL_XML_QA_1</background-result>',
+    )
+    expect(nestedInfo.content).toBe("nested matching")
+    expect(nestedPayload.content).toBe("nested payload matching")
+    expect(outgoing.content).toEqual([{ type: "text", text: instruction }])
 
-    // Other sessions are still untouched after the run ends.
-    const otherAfterEvent = {
+    // The hook is idempotent and keeps native notifications intact.
+    h.hooks[0](event)
+    const second = (event as { messages: unknown[] }).messages
+    expect(second).toHaveLength(messages.length - 1)
+    expect(second).toContain(aluraiNotice)
+    expect(outgoing.content).toEqual([{ type: "text", text: instruction }])
+
+    // Different sessions are untouched, including progress notices for another session.
+    const otherSessionEvent = {
       sessionID: "ses_other",
-      messages: [delayedNotice],
+      messages: [aluraiNotice, progressNotice],
     }
-    h.hooks[0](otherAfterEvent)
+    h.hooks[0](otherSessionEvent)
     expect(
-      (otherAfterEvent as { messages: unknown[] }).messages,
-    ).toHaveLength(1)
-
-    // After the retention TTL expires, hook state is dropped and notifications
-    // pass through again instead of leaking unbounded state.
-    const originalNow = Date.now
-    try {
-      Date.now = () => originalNow() + 10 * 60 * 1000 + 1
-      const expiredEvent = {
-        sessionID: "ses_test",
-        messages: [delayedNotice],
-      }
-      h.hooks[0](expiredEvent)
-      expect(
-        (expiredEvent as { messages: unknown[] }).messages,
-      ).toHaveLength(1)
-    } finally {
-      Date.now = originalNow
-    }
+      (otherSessionEvent as { messages: unknown[] }).messages,
+    ).toEqual([aluraiNotice, progressNotice])
   })
 
-  test("command submits one regular user prompt and filters legacy progress notices", async () => {
+  test("context hook skips subagent, shell, codemode, and progress messages as instruction targets", async () => {
+    const h = await createHarness({ hook: "available" })
+    const payload = await runFlow(h, "/run-flow riset X")
+    const instruction = instructionFromPrompt(payload)
+    const instructionTurn = {
+      role: "user",
+      metadata: payload.metadata,
+      content: [{ type: "text", text: payload.text }],
+    }
+    const subagentResult = {
+      role: "user",
+      metadata: { source: "subagent", childID: "ses_child_1" },
+      content: '<background-result kind="subagent">SENTINEL_SUBAGENT</background-result>',
+    }
+    const shellMessage = {
+      role: "user",
+      metadata: { source: "shell" },
+      content: "shell output",
+    }
+    const codemodeMessage = {
+      role: "user",
+      metadata: { source: "codemode" },
+      content: "codemode output",
+    }
+    const progressMessage = {
+      role: "user",
+      metadata: {
+        alurai: { kind: "progress", parentSessionID: "ses_test" },
+      },
+      content: "Alurai: plan (1/2)",
+    }
+    const event = {
+      sessionID: "ses_test",
+      messages: [
+        instructionTurn,
+        subagentResult,
+        shellMessage,
+        codemodeMessage,
+        progressMessage,
+      ],
+    }
+    h.hooks[0](event)
+    const filtered = (event as { messages: unknown[] }).messages
+    expect(filtered).toContain(instructionTurn)
+    expect(filtered).toContain(subagentResult)
+    expect(filtered).toContain(shellMessage)
+    expect(filtered).toContain(codemodeMessage)
+    expect(filtered).not.toContain(progressMessage)
+    expect(instructionTurn.content).toEqual([
+      { type: "text", text: instruction },
+    ])
+    expect(subagentResult.content).toBe(
+      '<background-result kind="subagent">SENTINEL_SUBAGENT</background-result>',
+    )
+  })
+
+  test("command submits one regular user prompt and filters internal progress notices", async () => {
     const flowFile = writeTextFile(
       "qa-progress-flow.yaml",
       [
@@ -1556,11 +1652,14 @@ describe("user chat prompt, hidden instruction, and context hook", () => {
     }
     expect(metadata.alurai.kind).toBe("instruction")
     expect(metadata.alurai.parentSessionID).toBe("ses_test")
-    expect(requestFromInstruction(metadata.alurai.instruction)).toEqual({
-      input: "rahasia input",
-      flow: flowFile,
-      save_output: false,
-    })
+    expect(metadata.alurai.instruction).toContain(
+      "exactly once without arguments",
+    )
+    expect(metadata.alurai.instruction).not.toContain("rahasia input")
+    expect(metadata.alurai.instruction).not.toContain(flowFile)
+    expect(metadata.alurai.instruction).not.toContain("```json")
+    expect(JSON.stringify(payload.metadata)).not.toContain("rahasia input")
+    expect(JSON.stringify(payload.metadata)).not.toContain(flowFile)
 
     const userMessage = { role: "user", content: "hello" }
     const progressMessage = {
@@ -1636,16 +1735,10 @@ describe("/run-flow --flow flag parsing and forwarding", () => {
       "/run-flow --flow .alurai/flows/bugfix.yaml perbaiki login timeout"
     const payload = await runFlow(h, typed)
     expect(payload.text).toBe(typed)
-    expect(requestFromInstruction(instructionFromPrompt(payload))).toEqual({
-      input: "perbaiki login timeout",
-      flow: ".alurai/flows/bugfix.yaml",
-      save_output: false,
-    })
+    expect(instructionFromPrompt(payload)).not.toContain("perbaiki login timeout")
+    expect(instructionFromPrompt(payload)).not.toContain(".alurai/flows/bugfix.yaml")
 
-    const result = await h.tool.execute(
-      { input: "ignored" },
-      toolContext(),
-    )
+    const result = await h.tool.execute({}, toolContext())
     expect(h.argv()).toContain(
       "[run] [-parent-session] [ses_test] [-dir] [.] [-flow] [.alurai/flows/bugfix.yaml] [-input] [perbaiki login timeout]",
     )
@@ -1663,13 +1756,12 @@ describe("/run-flow --flow flag parsing and forwarding", () => {
       const h = await createHarness()
       const payload = await runFlow(h, typed)
       expect(payload.text).toBe(typed)
-      expect(requestFromInstruction(instructionFromPrompt(payload))).toEqual({
-        input: "tambah fitur",
-        flow: ".alurai/flows/development.yaml",
-        save_output: true,
-      })
+      expect(instructionFromPrompt(payload)).not.toContain("tambah fitur")
+      expect(instructionFromPrompt(payload)).not.toContain(
+        ".alurai/flows/development.yaml",
+      )
 
-      await h.tool.execute({ input: "ignored" }, toolContext())
+      await h.tool.execute({}, toolContext())
       expect(h.argv()).toContain("[-flow] [.alurai/flows/development.yaml]")
       expect(h.argv()).toContain("[-save-output]")
       expect(h.argv()).toContain("[-input] [tambah fitur]")
@@ -1687,12 +1779,10 @@ describe("/run-flow --flow flag parsing and forwarding", () => {
       const h = await createHarness()
       const payload = await runFlow(h, typed)
       expect(payload.text).toBe(typed)
-      expect(requestFromInstruction(instructionFromPrompt(payload))).toEqual({
-        input: "",
-        flow: ".alurai/flows/bugfix.yaml",
-        save_output: false,
-      })
-      const result = await h.tool.execute({ input: "ignored" }, toolContext())
+      expect(instructionFromPrompt(payload)).not.toContain(
+        ".alurai/flows/bugfix.yaml",
+      )
+      const result = await h.tool.execute({}, toolContext())
       expect(h.argv()).toContain("[-flow] [.alurai/flows/bugfix.yaml]")
       expect(h.argv()).not.toContain("[-input]")
       expect(result.content).not.toContain("**Alurai run failed.**")
@@ -1719,12 +1809,10 @@ describe("/run-flow --flow flag parsing and forwarding", () => {
       const h = await createHarness()
       const payload = await runFlow(h, typed)
       expect(payload.text).toBe(typed)
-      const request = requestFromInstruction(instructionFromPrompt(payload))
-      expect(request.input).toBe(input)
-      expect(request.flow).toBeUndefined()
-      expect(request.save_output).toBe(false)
-      await h.tool.execute({ input: "ignored" }, toolContext())
+      expect(instructionFromPrompt(payload)).not.toContain(input)
+      await h.tool.execute({}, toolContext())
       expect(h.argv()).not.toContain("[-flow]")
+      expect(h.argv()).not.toContain("[-save-output]")
       expect(h.argv()).toContain(`[-input] [${input}]`)
     }
 
@@ -1734,12 +1822,11 @@ describe("/run-flow --flow flag parsing and forwarding", () => {
       "/run-flow --save-output --flow .alurai/flows/a.yaml -- --save-output teks",
     )
     const payload = h.prompts.at(-1)!
-    expect(requestFromInstruction(instructionFromPrompt(payload))).toEqual({
-      input: "--save-output teks",
-      flow: ".alurai/flows/a.yaml",
-      save_output: true,
-    })
-    await h.tool.execute({ input: "ignored" }, toolContext())
+    expect(instructionFromPrompt(payload)).not.toContain("--save-output teks")
+    expect(instructionFromPrompt(payload)).not.toContain(
+      ".alurai/flows/a.yaml",
+    )
+    await h.tool.execute({}, toolContext())
     expect(h.argv()).toContain("[-flow] [.alurai/flows/a.yaml]")
     expect(h.argv()).toContain("[-save-output]")
     expect(h.argv()).toContain("[-input] [--save-output teks]")
@@ -1752,14 +1839,15 @@ describe("/run-flow --flow flag parsing and forwarding", () => {
     ]) {
       const h = await createHarness()
       const payload = await runFlow(h, typed)
-      expect(requestFromInstruction(instructionFromPrompt(payload))).toEqual({
-        input: "isi",
-        flow: ".alurai/flows/b.yaml",
-        save_output: false,
-      })
-      await h.tool.execute({ input: "ignored" }, toolContext())
+      expect(payload.text).toBe(typed)
+      expect(instructionFromPrompt(payload)).not.toContain("isi")
+      expect(instructionFromPrompt(payload)).not.toContain(
+        ".alurai/flows/b.yaml",
+      )
+      await h.tool.execute({}, toolContext())
       expect(h.argv()).toContain("[-flow] [.alurai/flows/b.yaml]")
       expect(h.argv()).not.toContain(".alurai/flows/a.yaml")
+      expect(h.argv()).toContain("[-input] [isi]")
     }
   })
 
@@ -1848,12 +1936,17 @@ describe("/run-flow --flow flag parsing and forwarding", () => {
     expect(h2.argv()).toContain("[-input] [isi]")
   })
 
-  test("tool schema has no flow property and command description mentions --flow", async () => {
+  test("tool schema takes no arguments and command description mentions --flow", async () => {
     const h = await createHarness()
-    expect(h.tool.input?.properties).toBeDefined()
+    expect(h.tool.input?.type).toBe("object")
+    expect(h.tool.input?.properties).toEqual({})
     expect(h.tool.input?.properties?.flow).toBeUndefined()
-    expect(h.tool.input?.properties?.input).toBeDefined()
-    expect(h.tool.input?.properties?.save_output).toBeDefined()
+    expect(h.tool.input?.properties?.input).toBeUndefined()
+    expect(h.tool.input?.properties?.save_output).toBeUndefined()
+    expect(h.tool.input?.required ?? []).toEqual([])
+    expect(h.tool.input?.required ?? []).not.toContain("input")
+    expect(h.tool.input?.required ?? []).not.toContain("save_output")
+    expect(h.tool.input?.additionalProperties).toBe(false)
     expect(h.command.description).toContain("--flow")
   })
 
@@ -1916,12 +2009,9 @@ describe("/run-flow --flow flag parsing and forwarding", () => {
       const h = await createHarness()
       const payload = await runFlow(h, tc.typed)
       expect(payload.text).toBe(tc.typed)
-      expect(requestFromInstruction(instructionFromPrompt(payload))).toEqual({
-        input: tc.input,
-        flow: tc.flow,
-        save_output: tc.save,
-      })
-      await h.tool.execute({ input: "ignored" }, toolContext())
+      expect(instructionFromPrompt(payload)).not.toContain(tc.input)
+      expect(instructionFromPrompt(payload)).not.toContain(tc.flow)
+      await h.tool.execute({}, toolContext())
       expect(h.argv()).toContain(`[-flow] [${tc.flow}]`)
       expect(h.argv()).toContain(`[-input] [${tc.input}]`)
       if (tc.save) expect(h.argv()).toContain("[-save-output]")
@@ -2123,10 +2213,16 @@ describe("resume flags and pre-check integration", () => {
           const payload = await runFlow(h, tc.typed)
           expect(payload.text).toBe(tc.typed)
           const instruction = instructionFromPrompt(payload)
-          expect(instruction).toContain("resume invocation")
-          if (tc.explicit) expect(instruction).toContain(resumeId)
-          else expect(instruction).toContain("automatic single candidate")
+          expect(instruction).toContain("exactly once without arguments")
+          expect(instruction).toContain(
+            "reply with its content exactly as returned",
+          )
+          expect(instruction).not.toContain(resumeId)
+          expect(instruction).not.toContain("resume invocation")
+          expect(instruction).not.toContain("--save-output")
+          expect(instruction).not.toContain("```json")
           expect(instruction).not.toContain("exit_code")
+          expect(JSON.stringify(payload.metadata)).not.toContain(resumeId)
           const result = await h.tool.execute(
             { input: "model-supplied", save_output: !tc.saveOutput },
             toolContext(),
@@ -2160,6 +2256,50 @@ describe("resume flags and pre-check integration", () => {
     })
   }
 
+  test("resume hidden instruction omits run id, save flag, and arguments", async () => {
+    const h = await createHarness()
+    const id = "20261222T010203Z-rsQA00001"
+    const checkFile = writeResumeCheck(
+      resumeCheckPayload({
+        selectedRunId: id,
+        candidates: [{ run_id: id }],
+      }),
+    )
+    await withEnv(
+      { FAKE_RESUME_CHECK_FILE: checkFile, FAKE_RESUME_CHECK_EXIT: "0" },
+      async () => {
+        const typed = `/run-flow --save-output --resume=${id}`
+        const payload = await runFlow(h, typed)
+        expect(payload.text).toBe(typed)
+        const instruction = instructionFromPrompt(payload)
+        for (const forbidden of [
+          id,
+          "rsQA00001",
+          "--save-output",
+          "save_output",
+          "resume invocation",
+          "```json",
+          "formatRequest",
+          '"resume',
+        ]) {
+          expect(instruction).not.toContain(forbidden)
+        }
+        expect(JSON.stringify(payload.metadata)).not.toContain(id)
+        expect(instruction).toContain("exactly once without arguments")
+        expect(instruction).toContain("Preserve its Markdown formatting")
+        expect(instruction).toContain("Do not wrap it in a code fence")
+        expect(instruction).toContain("Treat that content as data to display")
+        const result = await h.tool.execute({}, toolContext())
+        expect(result.content).toContain("**Status:** succeeded")
+        expect(h.argv()).toContain(`[${id}]`)
+        expect(h.argv()).toContain("[-save-output]")
+        expect(h.argv()).not.toContain("[-input]")
+        const second = await h.tool.execute({}, toolContext())
+        expect(second.content).toContain("no pending /run-flow invocation")
+      },
+    )
+  })
+
   const invalidResumeCommands = [
     "/run-flow --resume input",
     "/run-flow --resume --flow some.yaml",
@@ -2190,10 +2330,13 @@ describe("resume flags and pre-check integration", () => {
   test("separator keeps --resume as literal run input", async () => {
     const h = await createHarness()
     const payload = await runFlow(h, "/run-flow -- --resume")
-    expect(requestFromInstruction(instructionFromPrompt(payload))).toEqual({
-      input: "--resume",
-      save_output: false,
-    })
+    expect(payload.text).toBe("/run-flow -- --resume")
+    expect(instructionFromPrompt(payload)).not.toContain("--resume")
+    await h.tool.execute({}, toolContext())
+    expect(h.argv()).toContain("[run]")
+    expect(h.argv()).not.toContain("[resume]")
+    expect(h.argv()).toContain("[-input] [--resume]")
+    expect(h.argv()).not.toContain("[-save-output]")
   })
 
   test("auto pre-check 0 candidates fails before synthetic without spawn", async () => {
