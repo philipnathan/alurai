@@ -35,9 +35,15 @@ type Step struct {
 	// outputNode is the raw YAML value of the optional output field, retained
 	// so configuration validation can report step context and YAML locations.
 	outputNode *yaml.Node
+	// routeNode is the raw YAML value of the optional route field, retained
+	// for strict node validation with YAML locations.
+	routeNode *yaml.Node
 	// schema is the compiled output contract, populated only after Validate
 	// succeeds. It stays nil for steps without an output field.
 	schema *outputjson.Schema
+	// routes is the compiled routing configuration, populated only after
+	// Validate succeeds.
+	routes []Route
 }
 
 // OutputSchema returns the compiled output schema for the step, or nil when
@@ -56,10 +62,20 @@ type StepOutput struct {
 	JSON   JSONObject
 }
 
+// LoopContext is the loop state available to templates at .Loop. It is a
+// snapshot of the most recent route jump; before any jump it is the zero value
+// with From "", Round 0, and an empty Outcome object.
+type LoopContext struct {
+	From    string
+	Round   int
+	Outcome JSONObject
+}
+
 // TemplateData is the data passed to text/template when rendering prompts.
 type TemplateData struct {
 	Input string
 	Steps map[string]StepOutput
+	Loop  LoopContext
 
 	projectRoot string
 	fileAccess  bool
@@ -69,8 +85,15 @@ type TemplateData struct {
 // NewTemplateData builds the template dot with an explicit project root used to
 // resolve relative {{ .File "path" }} references. Relative roots are normalized
 // to an absolute path once here so later resolution does not depend on the
-// process working directory.
+// process working directory. Loop uses its zero value with an empty Outcome.
 func NewTemplateData(projectRoot, input string, steps map[string]StepOutput) TemplateData {
+	return NewTemplateDataWithLoop(projectRoot, input, steps, LoopContext{})
+}
+
+// NewTemplateDataWithLoop builds the template dot with an explicit loop
+// context. The Outcome map is normalized to a non-nil empty object and copied
+// so later caller mutation cannot change the rendered data.
+func NewTemplateDataWithLoop(projectRoot, input string, steps map[string]StepOutput, loop LoopContext) TemplateData {
 	root := projectRoot
 	if root == "" {
 		root = "."
@@ -78,9 +101,15 @@ func NewTemplateData(projectRoot, input string, steps map[string]StepOutput) Tem
 	if abs, err := filepath.Abs(root); err == nil {
 		root = abs
 	}
+	outcome := JSONObject{}
+	for k, v := range loop.Outcome {
+		outcome[k] = v
+	}
+	loop.Outcome = outcome
 	return TemplateData{
 		Input:       input,
 		Steps:       steps,
+		Loop:        loop,
 		projectRoot: root,
 		fileAccess:  true,
 	}
@@ -101,6 +130,7 @@ type stepYAML struct {
 	Agent  string    `yaml:"agent"`
 	Model  string    `yaml:"model"`
 	Output yaml.Node `yaml:"output"`
+	Route  yaml.Node `yaml:"route"`
 }
 
 // Parse strictly decodes YAML (unknown fields rejected, single document only),
@@ -141,6 +171,11 @@ func Parse(data []byte) (*Flow, error) {
 			n := rs.Output
 			outputNode = &n
 		}
+		var routeNode *yaml.Node
+		if rs.Route.Kind != 0 {
+			n := rs.Route
+			routeNode = &n
+		}
 		f.Steps[i] = Step{
 			ID:         rs.ID,
 			Type:       rs.Type,
@@ -148,6 +183,7 @@ func Parse(data []byte) (*Flow, error) {
 			Agent:      rs.Agent,
 			Model:      rs.Model,
 			outputNode: outputNode,
+			routeNode:  routeNode,
 		}
 	}
 	applyDefaults(f)

@@ -83,12 +83,63 @@ claim, not a security guarantee. Treat all model output as untrusted data.
   artifacts, terminal-mode process argv, and possibly the success report (which
   still prints the last step's output). Treat prompts, reports, and saved
   artifacts as sensitive local data.
-- `alurai validate` validates output contracts and dry-runs `.JSON` templates
-  using deterministic sample values (`enum` first value, `string` `"x"`,
-  `number`/`integer` `0`, `boolean` `false`; optional fields excluded). It stays
-  offline: no model/OpenCode call and no `.alurai/runs/` creation.
-- Routing, loops, `goto`, retries, `type: shell`, full JSON Schema, nested
-  objects/arrays, coercion, and automatic extraction are not included.
+- `alurai validate` validates output contracts, `route` configuration, and
+  dry-runs `.JSON`/`.Loop` templates using deterministic sample values (`enum`
+  first value, `string` `"x"`, `number`/`integer` `0`, `boolean` `false`;
+  optional fields excluded) and the zero loop context (`From=""`, `Round=0`,
+  empty `Outcome`). It stays offline: no model/OpenCode call and no
+  `.alurai/runs/` creation. Route configuration is validated before `.File`
+  references are read.
+
+## Bounded routing/loops and untrusted feedback
+
+A step with a JSON `output` contract may declare `route` entries that jump back
+to an earlier step when validated fields match (`when`), bounded by
+`max_rounds` per route entry. The target step reads the reviewer context from
+`.Loop.From`, `.Loop.Round`, and `.Loop.Outcome.<required-field>`.
+
+- `goto` can only target an earlier step; `when` keys must be declared
+  `required` fields of the step's schema; values must match the property type
+  exactly (no coercion, no `float64` precision loss); `max_rounds` must be a
+  positive integer. Invalid configuration fails `validate`/`run` before model
+  calls, `.File` reads, or artifacts.
+- `.Loop.Outcome` exposes only declared `required` fields from the triggering
+  reviewer's validated JSON output. Allowed template access is `.Loop.From`,
+  `.Loop.Round`, `.Loop.Outcome.<field>`, and
+  `index .Loop.Outcome "<literal-field>"`; printing/aliasing/iterating whole
+  `.Loop` or `.Loop.Outcome`, dynamic keys, chains, `with`/`range` over those
+  objects, and variable aliases are rejected fail-closed. Missing fields fail
+  safely without leaking values.
+- Guard rework branches with `{{ if .Loop.From }}` or
+  `{{ if eq .Loop.From "qa" }}` so dry-run validation with the zero loop context
+  passes; unguarded `.Loop.Outcome.<field>` access fails safely during
+  `validate`.
+- `max_rounds: N` allows at most N jumps per route entry. When the first
+  matching route's counter is already at `max_rounds`, the run fails with a safe
+  error (step, target, limit only), the triggering step remains `succeeded`, no
+  target/following step runs, and no route/feedback values appear in logs,
+  errors, or metadata. Execution is sequential after a jump, so after a security
+  rework QA runs again before security runs again.
+- Step failures (harness error, timeout, cancellation, empty output, invalid
+  JSON) remain fail-fast: routes are not evaluated and there is no retry.
+- Feedback and other required JSON fields are **not sanitized**: schema
+  validation checks shape/types/enum only. Reviewer output can contain prompt
+  injection or control characters. Treat it as untrusted data, keep rework
+  prompts guarded, bound `max_rounds`, and do not treat a model `verdict` as a
+  security guarantee.
+- With `-save-output`, each attempt has separate artifacts
+  (`NN_<id>.*` for attempt 1, `NN_<id>.attempt-N.*` for later attempts) and its
+  own `run.json` entry with additive `attempt`, `loop_from`, and `loop_round`
+  fields. Logs contain only operational metadata (`step_id`, `step_index`,
+  `attempt`, `loop_from`, `loop_round`, `route_index`, `target`, `round`,
+  `max_rounds`) and never prompts, feedback, JSON values, raw output, NDJSON, or
+  stderr. Prompt/output artifacts and the success report `output:` can still
+  contain sensitive model data; loops may create multiple such local copies.
+  New run directories use owner-only `0700` permissions and run files `0600`.
+- Not included: `type: shell`, retries for execution failures, forward/free
+  `goto`, conditions referencing other steps, OR conditions, human approval
+  gates, full JSON Schema, nested objects/arrays, coercion, and automatic
+  extraction.
 
 ## Troubleshooting
 
@@ -159,6 +210,12 @@ If `/run-flow` reports that `alurai` or the `alurai_run` tool is missing:
 | `invalid JSON output at root: duplicate field in JSON object` | The object contained a duplicate key (including escape-equivalent keys). Duplicate keys are rejected deterministically |
 | `output.format: expected "json"` or `output.schema...: unknown field ...` during `validate`/`run` | Invalid `output` contract: `format` must be `json`, root `type` must be omitted or `object`, `properties` must be non-empty with only primitive `type` (`string`, `number`, `integer`, `boolean`) and optional string `enum`, `required` must list unique declared properties, and unknown YAML fields/duplicate keys are rejected. `run` fails before creating a run, calling the model, or writing `.alurai/runs/` |
 | `invalid use of .JSON: .Steps.<id>.JSON field "note" is not a declared required output field` | Templates may reference only `required` fields of a previous step with an `output` contract. Optional/undeclared fields, `.JSON` on steps without contracts, self/forward references, whole-object access, and dynamic `index` keys are rejected at `validate` and render time rather than returning empty values |
+| `route[0].goto: goto references an unknown step` / `goto must target an earlier step` / `max_rounds: expected a positive integer` | Invalid `route` configuration. `goto` must be an existing earlier step id, `when` must match required schema fields with exact literal scalar values, and `max_rounds` must be a positive integer. `validate` and `run` reject this before reading `.File`, creating a run, or calling the model |
+| `route requires an output contract with format json` | A step declared `route` without `output: {format: json, schema: ...}`. Add a JSON output contract or remove `route` |
+| `invalid use of .Loop: ...` | Template tried to print/alias/iterate whole `.Loop` or `.Loop.Outcome`, use a dynamic key, chain, or `with`/`range` over those objects. Use `.Loop.From`, `.Loop.Round`, `.Loop.Outcome.<required-field>`, or `index .Loop.Outcome "<literal>"` only |
+| `failed to render prompt: ... map has no entry for key "feedback"` | A prompt accessed `.Loop.Outcome.<field>` before any jump (zero loop during `validate`) or a field not exposed by the triggering schema. Guard rework branches with `{{ if .Loop.From }}` or `{{ if eq .Loop.From "qa" }}` |
+| `step #N "qa": route to "implement" exceeded max_rounds (N)` | The first matching route reached its `max_rounds` limit. The target and later steps did not run; the triggering step is recorded as succeeded and is reported as `failed_step`. Increase the bound or make the reviewer pass; errors never include feedback/field values |
+| Repeated step ids in report `steps:` / multiple `run.json` entries / `.attempt-N.*` files | Normal when a `route` loop jumps back. Each execution is a separate attempt with its own artifacts and `run.json` entry (`attempt`, `loop_from`, `loop_round`); attempt 1 keeps `NN_<id>.*` names and attempt N ≥ 2 uses `NN_<id>.attempt-N.*` |
 | `failed to render prompt: template "prompt" execution failed at line ...` | A template expression failed at runtime (for example `range` over a scalar or a removed conversion method). The diagnostic is intentionally sanitized and never contains model field values; existing `.Steps` access and `missingkey=error` messages still work |
 | `invalid template expression: printing or passing the root template data is not allowed` | Root data printed or passed at top level or inside `if` (which does not rebind dot), such as `{{ . }}`, `printf "%v" .`, or aliasing the root, would dump validated JSON and loaded `.File` contents. Access `.Input`, `.Steps.<id>.Output`, `.Steps.<id>.JSON.<required-field>`, or `.File "path"` directly instead; contextual dot inside `with`/`range` (`{{ with .Input }}{{ . }}{{ end }}`, `{{ range .Steps }}{{ . }}{{ end }}`) is allowed |
 | `invalid JSON output at root: output is empty` | A step with an `output` contract produced empty/whitespace-only text. Without a contract the older `empty agent output` error applies |
@@ -167,4 +224,4 @@ If `/run-flow` reports that `alurai` or the `alurai_run` tool is missing:
 | `step #N "...": run canceled` | The run context was interrupted (`Ctrl+C`/signal or a canceled tool); terminal mode sends `SIGINT` to OpenCode, child-session mode calls the child session's `/interrupt` endpoint |
 | `tool_errors` > 0 in `run.json` | A tool action was rejected (`ask`/deny permission); configure OpenCode permissions or adjust the prompt not to use that tool |
 | `artifacts: not saved` in the report | Normal default (`-save-output` false): no run files were written. Use `-save-output` (or `/run-flow --save-output ...`) when you want artifacts/logs, then delete old `.alurai/runs/<run-id>/` folders yourself |
-| Unexpected output/step behavior | Rerun with `-save-output -log-level debug`, then inspect `NN_<id>.prompt.txt`, `NN_<id>.output.txt`, `NN_<id>.events.ndjson`, and logs. Raw output/values appear only in raw artifacts (when saved) and successful reports, never in `run.json` errors or the operational log |
+| Unexpected output/step behavior | Rerun with `-save-output -log-level debug`, then inspect `NN_<id>.prompt.txt`, `NN_<id>.output.txt`, `NN_<id>.events.ndjson` (and `.attempt-N.*` for repeated attempts), and logs. Raw output/values appear only in raw artifacts (when saved) and successful reports, never in `run.json` errors or the operational log |

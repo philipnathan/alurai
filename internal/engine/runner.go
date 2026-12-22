@@ -127,11 +127,28 @@ func (r *Runner) Run(ctx context.Context, f *flow.Flow, opts RunOptions) (RunRes
 	stepOutputs := make(map[string]flow.StepOutput, len(f.Steps))
 	var lastOutput string
 
-	for i, step := range f.Steps {
+	stepIndexByID := make(map[string]int, len(f.Steps))
+	routeCounters := make([][]int, len(f.Steps))
+	for i := range f.Steps {
+		stepIndexByID[f.Steps[i].ID] = i
+		routeCounters[i] = make([]int, len(f.Steps[i].Routes()))
+	}
+	attempts := make(map[string]int, len(f.Steps))
+	loop := flow.LoopContext{From: "", Round: 0, Outcome: flow.JSONObject{}}
+
+	for i := 0; i < len(f.Steps); {
+		step := f.Steps[i]
 		idx := i + 1
+		attempts[step.ID]++
+		attempt := attempts[step.ID]
+		loopAtStart := cloneLoopContext(loop)
+
 		stepLog := runLog.With(
 			slog.String("step_id", step.ID),
 			slog.Int("step_index", idx),
+			slog.Int("attempt", attempt),
+			slog.String("loop_from", loopAtStart.From),
+			slog.Int("loop_round", loopAtStart.Round),
 			slog.String("step_type", step.Type),
 			slog.String("agent", step.Agent),
 			slog.String("model", step.Model),
@@ -143,7 +160,7 @@ func (r *Runner) Run(ctx context.Context, f *flow.Flow, opts RunOptions) (RunRes
 		}
 
 		stepStarted := time.Now()
-		env := &StepEnv{Dir: opts.Dir, Input: opts.Input, Steps: stepOutputs, Harness: r.harness}
+		env := &StepEnv{Dir: opts.Dir, Input: opts.Input, Steps: stepOutputs, Loop: loopAtStart, Harness: r.harness}
 
 		var res StepResult
 		var execErr error
@@ -188,6 +205,9 @@ func (r *Runner) Run(ctx context.Context, f *flow.Flow, opts RunOptions) (RunRes
 			Type:       step.Type,
 			Status:     StatusSucceeded,
 			Attempts:   1,
+			Attempt:    attempt,
+			LoopFrom:   loopAtStart.From,
+			LoopRound:  loopAtStart.Round,
 			Agent:      step.Agent,
 			Model:      step.Model,
 			SessionID:  res.SessionID,
@@ -219,7 +239,7 @@ func (r *Runner) Run(ctx context.Context, f *flow.Flow, opts RunOptions) (RunRes
 				execErr = fmt.Errorf("%w; %w", execErr, recErr)
 			}
 		} else {
-			promptFile, outputFile, rawFile, stderrFile := ArtifactFiles(idx, step.ID)
+			promptFile, outputFile, rawFile, stderrFile := ArtifactFilesForAttempt(idx, step.ID, attempt)
 			stepLog.Debug("step artifacts written",
 				slog.String("prompt_file", promptFile),
 				slog.String("output_file", outputFile),
@@ -282,6 +302,64 @@ func (r *Runner) Run(ctx context.Context, f *flow.Flow, opts RunOptions) (RunRes
 
 		stepOutputs[step.ID] = flow.StepOutput{Output: res.Output, JSON: validatedJSON}
 		lastOutput = res.Output
+
+		// Evaluate routes in declaration order; the first matching entry wins.
+		// Route evaluation happens only after a successful step with validated
+		// JSON output.
+		routes := step.Routes()
+		matchedRoute := -1
+		for ri := range routes {
+			if routes[ri].Matches(validatedJSON) {
+				matchedRoute = ri
+				break
+			}
+		}
+		if matchedRoute >= 0 {
+			route := routes[matchedRoute]
+			count := routeCounters[i][matchedRoute]
+			routeLog := stepLog.With(
+				slog.Int("route_index", matchedRoute+1),
+				slog.String("target", route.Goto()),
+				slog.Int("max_rounds", route.MaxRounds()),
+			)
+			if count >= route.MaxRounds() {
+				routeLog = routeLog.With(slog.Int("round", count))
+				routeErr := &stepError{
+					index: idx,
+					id:    step.ID,
+					err:   fmt.Errorf("route to %q exceeded max_rounds (%d)", route.Goto(), route.MaxRounds()),
+				}
+				routeLog.Error("route limit exceeded", slog.String("error", ErrorForLog(routeErr)))
+				result.Status = StatusFailed
+				result.FailedStep = step.ID
+
+				runErr := error(routeErr)
+				if ferr := r.store.FinishRun(runID, StatusFailed, runErr.Error()); ferr != nil {
+					finishErr := fmt.Errorf("failed to update run.json: %w", ferr)
+					routeLog.Error("run finish failed", slog.String("error", finishErr.Error()))
+					runErr = fmt.Errorf("%w; %w", runErr, finishErr)
+				}
+				runLog.Info("run finished",
+					slog.String("status", string(StatusFailed)),
+					slog.Int64("duration_ms", time.Since(runStarted).Milliseconds()),
+					slog.Int("steps_total", len(f.Steps)),
+					slog.Int("steps_recorded", len(result.Steps)),
+					slog.String("failed_step", step.ID),
+				)
+				return result, runErr
+			}
+			count++
+			routeCounters[i][matchedRoute] = count
+			loop = flow.LoopContext{
+				From:    step.ID,
+				Round:   count,
+				Outcome: cloneJSONObject(validatedJSON),
+			}
+			routeLog.Info("route selected", slog.Int("round", count))
+			i = stepIndexByID[route.Goto()]
+			continue
+		}
+		i++
 	}
 
 	if ferr := r.store.FinishRun(runID, StatusSucceeded, ""); ferr != nil {
@@ -307,6 +385,24 @@ func (r *Runner) Run(ctx context.Context, f *flow.Flow, opts RunOptions) (RunRes
 		slog.Int("output_bytes", len(lastOutput)),
 	)
 	return result, nil
+}
+
+// cloneJSONObject returns a shallow copy of validated JSON fields so loop
+// snapshots never share the map stored in stepOutputs.
+func cloneJSONObject(src flow.JSONObject) flow.JSONObject {
+	out := make(flow.JSONObject, len(src))
+	for k, v := range src {
+		out[k] = v
+	}
+	return out
+}
+
+func cloneLoopContext(in flow.LoopContext) flow.LoopContext {
+	return flow.LoopContext{
+		From:    in.From,
+		Round:   in.Round,
+		Outcome: cloneJSONObject(in.Outcome),
+	}
 }
 
 // normalizeStepError maps the execution error + step context status to the

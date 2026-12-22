@@ -52,6 +52,9 @@ type stepFileJSON struct {
 	Type       string `json:"type"`
 	Status     string `json:"status"`
 	Attempts   int    `json:"attempts"`
+	Attempt    int    `json:"attempt"`
+	LoopFrom   string `json:"loop_from"`
+	LoopRound  int    `json:"loop_round"`
 	Agent      string `json:"agent"`
 	Model      string `json:"model"`
 	SessionID  string `json:"session_id"`

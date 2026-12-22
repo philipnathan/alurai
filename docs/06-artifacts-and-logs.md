@@ -11,12 +11,13 @@ Each saved run creates `.alurai/runs/<run-id>/` under the `-dir` project root
 
 ```text
 .alurai/runs/<run-id>/
-  flow.yaml                  # flow snapshot taken at run time (keeps .File templates)
-  NN_<id>.prompt.txt         # rendered prompt for that step (includes .File content and substituted .JSON values)
-  NN_<id>.output.txt         # step answer (including raw invalid JSON on output-validation failure)
+  flow.yaml                  # flow snapshot taken at run time (raw bytes; keeps .File/.Loop/.JSON templates)
+  NN_<id>.prompt.txt         # rendered prompt for attempt 1 (includes .File content and substituted .JSON/.Loop values)
+  NN_<id>.output.txt         # step answer for attempt 1 (including raw invalid JSON on output-validation failure)
   NN_<id>.events.ndjson      # terminal mode: raw OpenCode NDJSON; /run-flow child mode: collected session messages JSONL
   NN_<id>.stderr.txt         # OpenCode stderr
-  run.json                   # status, steps, session_id, exit_code, duration, safe error
+  NN_<id>.attempt-N.prompt.txt  # attempt N >= 2 of the same step (same suffix for output/events/stderr)
+  run.json                   # status, steps (one entry per attempt), session_id, exit_code, duration, safe error
   alurai.log.jsonl           # operational JSONL log, no prompt/output content
 ```
 
@@ -39,45 +40,64 @@ jq . .alurai/runs/<run-id>/alurai.log.jsonl
 ```
 
 - **`run.json`**: run/step status, `session_id`, `exit_code`, `tool_errors`,
-  duration, artifact file paths, error. Rewritten atomically after each step.
-  `flow_path` is the effective flow path: when selected with `-flow` it is the
-  resolved absolute path; default and positional invocations keep their prior
-  form. The `flow.yaml` snapshot is the selected file's bytes. For a failed
-  JSON output validation, `error` contains only the step context, root/declared
-  schema field path, and reason; it never contains raw model output, field
-  values, JSON snippets, or undeclared field names.
+  duration, artifact file paths, error. Rewritten atomically after each attempt.
+  Each entry in `steps[]` represents one attempt in execution order; a step
+  that runs again due to a `route` loop adds another entry (the same `id` may
+  appear multiple times). Existing fields are preserved; additive fields
+  `attempt` (1-based per step id), `loop_from`, and `loop_round` record the loop
+  context when the attempt started (`""`/`0` before any jump). `attempts`
+  remains `1` per entry and `version` remains `1`. `flow_path` is the effective
+  flow path: when selected with `-flow` it is the resolved absolute path;
+  default and positional invocations keep their prior form. The `flow.yaml`
+  snapshot is the selected file's raw bytes. For a failed JSON output validation
+  or a `max_rounds` route failure, `error` contains only safe step/route
+  metadata and a reason; it never contains raw model output, field values,
+  feedback, JSON snippets, or undeclared field names. On a `max_rounds` failure
+  the triggering step's entry remains `succeeded` and `failed_step` in the
+  report names that triggering step.
 - **`alurai.log.jsonl`**: operational log built on `log/slog` JSON handler, one
   JSON object per line with UTC RFC3339 timestamp in the `time` field, `level`,
   `msg`, `component`, `run_id`, `flow_name`, and step fields (`step_id`,
-  `step_index`, `duration_ms`, `session_id`, `exit_code`, `tool_errors`,
-  `output_bytes`, etc.).
+  `step_index`, `attempt`, `loop_from`, `loop_round`, `duration_ms`,
+  `session_id`, `exit_code`, `tool_errors`, `output_bytes`, etc.). Route
+  decision logs add `route_index` (1-based YAML order), `target`, `round`, and
+  `max_rounds`; a route limit failure is logged at error level with the same
+  metadata and a safe error message.
 - **Never logged**: prompt content (including content inserted by
-  `{{ .File "path" }}` and values substituted from validated `.JSON` fields),
-  referenced file content, model output, raw NDJSON, OpenCode stderr,
-  environment variables, or credentials. Output-validation failures log only
-  the safe error (step, path, reason).
-- `NN_<id>.prompt.txt` contains the complete rendered prompt, including file
-  content read through `.File` and validated JSON values substituted into the
-  prompt. The `flow.yaml` snapshot keeps the original flow template
-  (`{{ .File "..." }}` and `.Steps.<id>.JSON...`), not the inserted content.
-- With a validated JSON `output` contract, `NN_<id>.output.txt` is always the
-  raw final assistant text (not normalized or re-serialized). If JSON
-  validation fails and `-save-output` is set, the four artifact files are still
-  written for that failed step, so `NN_<id>.output.txt` contains the raw
-  invalid output (plus raw events/stderr) for local diagnosis. Without
-  `-save-output`, output-validation failures still write nothing under
-  `.alurai/runs/`. `run.json`, the log, the failure report, and stderr remain
-  free of the raw invalid output and sensitive values.
+  `{{ .File "path" }}` and values substituted from validated `.JSON` fields or
+  `.Loop.Outcome`), referenced file content, model output, raw NDJSON, OpenCode
+  stderr, environment variables, credentials, or JSON field values/feedback.
+  Output-validation and route failures log only safe metadata/errors.
+- `NN_<id>.prompt.txt` contains the complete rendered prompt for attempt 1,
+  including file content read through `.File`, validated JSON values, and loop
+  feedback substituted into the prompt; attempt N ≥ 2 uses
+  `NN_<id>.attempt-N.prompt.txt`. The `flow.yaml` snapshot keeps the original
+  flow template (`{{ .File "..." }}`, `.Steps.<id>.JSON...`, and `.Loop...`),
+  not the inserted content.
+- With a validated JSON `output` contract, `NN_<id>.output.txt` (or
+  `.attempt-N.output.txt`) is always the raw final assistant text (not
+  normalized or re-serialized). If JSON validation fails and `-save-output` is
+  set, the four artifact files are still written for that failed attempt, so
+  the output file contains the raw invalid output (plus raw events/stderr) for
+  local diagnosis. Without `-save-output`, output-validation failures and route
+  loops still write nothing under `.alurai/runs/`. `run.json`, the log, the
+  failure report, and stderr remain free of the raw invalid output and
+  sensitive values.
 - `run.json`, step artifacts, and `alurai.log.jsonl` may contain your project
   data; treat `.alurai/runs/` as local sensitive data and exclude it from git
-  (add `.alurai/runs/` to `.gitignore`). This is one reason saving artifacts is
-  opt-in and off by default. JSON validation only checks shape/types/enum
+  (add `.alurai/runs/` to `.gitignore`). New run directories are created with
+  owner-only `0700` permissions and run files with `0600` so other local users
+  cannot read them. This is one reason saving artifacts is opt-in and off by
+  default. JSON validation only checks shape/types/enum
   against the schema, not whether string content is safe, so artifacts and
-  prompts can still contain prompt injection or sensitive model data.
+  prompts can still contain prompt injection or sensitive model data; loops can
+  create multiple copies of that sensitive data when rework occurs.
 - The successful report's `output:` section still prints the last step's output
-  and may contain sensitive model data or substituted JSON values. In terminal
-  mode the rendered prompt is passed to `opencode` via argv and may be visible
-  in the process list.
+  and may contain sensitive model data or substituted JSON values. Its
+  `steps:` line lists each attempt in execution order (repeated step ids appear
+  more than once) but metadata never contains prompts, feedback, or raw output.
+  In terminal mode the rendered prompt is passed to `opencode` via argv and may
+  be visible in the process list.
 - For more detailed logs, rerun with `-save-output -log-level debug`:
 
   ```bash

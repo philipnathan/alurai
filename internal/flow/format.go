@@ -26,6 +26,10 @@ func (s StepOutput) Format(f fmt.State, verb rune) {
 	}
 }
 
+func (l LoopContext) Format(f fmt.State, _ rune) {
+	fmt.Fprintf(f, "{From:%q Round:%d Outcome:[validated JSON output]}", l.From, l.Round)
+}
+
 func (d TemplateData) Format(f fmt.State, _ rune) {
 	io.WriteString(f, "[template data]")
 }

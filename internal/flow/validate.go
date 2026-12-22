@@ -22,10 +22,11 @@ func Validate(f *Flow, projectRoot string) error {
 	if f == nil {
 		return errors.New("flow is nil")
 	}
-	// Fail-closed: always recompute compiled schemas so a failed validation
-	// never leaves a stale schema behind.
+	// Fail-closed: always recompute compiled schemas and routes so a failed
+	// validation never leaves stale configuration behind.
 	for i := range f.Steps {
 		f.Steps[i].schema = nil
+		f.Steps[i].routes = nil
 	}
 	applyDefaults(f)
 
@@ -41,6 +42,7 @@ func Validate(f *Flow, projectRoot string) error {
 
 	seen := make(map[string]bool, len(f.Steps))
 	schemas := make([]*outputjson.Schema, len(f.Steps))
+	stepIndexes := make(map[string]int, len(f.Steps))
 
 	// First pass: validate step metadata and output configuration for every
 	// step before rendering any template, so forward JSON references fail
@@ -58,6 +60,7 @@ func Validate(f *Flow, projectRoot string) error {
 			return stepErrorf(idx, s.ID, "duplicate id")
 		}
 		seen[s.ID] = true
+		stepIndexes[s.ID] = i
 
 		if s.Type != "agent" {
 			return fmt.Errorf("step #%d %q: %w: %q (only \"agent\" is supported)", idx, s.ID, ErrUnsupportedStepType, s.Type)
@@ -73,6 +76,23 @@ func Validate(f *Flow, projectRoot string) error {
 			}
 			schemas[i] = schema
 		}
+	}
+
+	// Pre-pass for routes: validate every route configuration using the
+	// complete step ID map and compiled schemas before rendering any prompt or
+	// reading any .File reference.
+	routes := make([][]Route, len(f.Steps))
+	for i := range f.Steps {
+		s := &f.Steps[i]
+		if s.routeNode == nil {
+			continue
+		}
+		idx := i + 1
+		compiled, err := validateRouteNode(s.routeNode, schemas[i], i, stepIndexes)
+		if err != nil {
+			return stepErrorf(idx, s.ID, "%v", err)
+		}
+		routes[i] = compiled
 	}
 
 	// Second pass: dry-run render each prompt in order with sample previous outputs.
@@ -95,9 +115,10 @@ func Validate(f *Flow, projectRoot string) error {
 		steps[s.ID] = StepOutput{Output: "x", JSON: jsonObj}
 	}
 
-	// Commit compiled schemas only after the whole flow validates.
+	// Commit compiled schemas and routes only after the whole flow validates.
 	for i := range f.Steps {
 		f.Steps[i].schema = schemas[i]
+		f.Steps[i].routes = routes[i]
 	}
 	return nil
 }

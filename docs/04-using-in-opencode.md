@@ -137,7 +137,12 @@ the CLI flags documented in [CLI reference](07-cli-reference.md):
    `-input` argument (direct argv, no shell quoting or expansion; empty input
    omits `-input`).
 4. Alurai's deterministic engine validates the flow and runs each step
-   sequentially. In this mode the OpenCode harness uses `opencode api` to:
+   sequentially. The plugin is unchanged and calls the same `alurai run`
+   engine, so flows with bounded `route` loops and `.Loop` prompt context work
+   in `/run-flow` mode with the same validation, `max_rounds`, per-attempt
+   artifacts, `run.json` fields, and privacy rules as terminal runs (see
+   [Write flows](02-writing-flows.md#bounded-routing-and-loops-route)). In this
+   mode the OpenCode harness uses `opencode api` to:
    - create a native child session with `parentID` = the chat session and title
      `Alurai: <step-id>` (each step appears in OpenCode's Subagents panel),
    - prompt the child session, then poll `GET /api/session/{id}` with backoff

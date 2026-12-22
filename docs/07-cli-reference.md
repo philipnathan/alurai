@@ -49,7 +49,7 @@ Rules:
 | `-bin` | `opencode` | Path/name of the OpenCode executable |
 | `-log-level` | `info` | `debug\|info\|warn\|error` for `alurai.log.jsonl` (written only with `-save-output`); other values = exit 2 |
 | `-parent-session` | `""` | OpenCode parent session ID; runs each step as a native child session via `opencode api` instead of `opencode run` (used by `/run-flow`) |
-| `-save-output` | `false` | Save run artifacts under `.alurai/runs/<run-id>/` (flow snapshot, `run.json`, artifacts, log). Rendered `NN_<id>.prompt.txt` includes content inserted by `.File`, while `alurai.log.jsonl` never contains prompt or file content. When false, nothing is written under `.alurai/runs/` and reports show `artifacts: not saved` |
+| `-save-output` | `false` | Save run artifacts under `.alurai/runs/<run-id>/` (flow snapshot, `run.json`, per-attempt artifacts, log). Rendered `NN_<id>.prompt.txt` includes content inserted by `.File`, while `alurai.log.jsonl` never contains prompt or file content. Repeated attempts use `NN_<id>.attempt-N.*`. When false, nothing is written under `.alurai/runs/` and reports show `artifacts: not saved` |
 | `-flow` | `""` | Select the flow: bare filename (e.g. `ringkas-dokumen.yaml`) is searched in `<dir>/.alurai/flows/` then global `flows/`; a path resolves relative to `-dir` or absolute; never falls back to default `flow.yaml`; cannot be combined with positional `flow.yaml`; empty value invalid; repeated flag uses last value |
 
 See [Flow resolution](05-flow-resolution.md) for the full lookup rules and
@@ -63,10 +63,12 @@ See [Flow resolution](05-flow-resolution.md) for the full lookup rules and
 
 `validate` prints `OK: "<name>", <N> step` (or `steps`) to stdout. It never
 calls OpenCode/LLM and never creates files under `.alurai/runs/`. It validates
-the YAML, step rules, any `output` contract, and dry-run renders every prompt
+the YAML, step rules, any `output` contract, any `route` configuration
+(`when`, `goto`, `max_rounds`) in a pre-pass, and dry-run renders every prompt
 (including `.Steps.<id>.JSON` references using deterministic sample values for
-required fields of prior steps). Invalid output/schema configuration or
-template references fail with exit code `1` and a clear error on stderr.
+required fields of prior steps and the zero `.Loop` context). Invalid
+output/schema/route configuration or template references fail with exit code
+`1` and a clear error on stderr.
 
 No new CLI flags are introduced for `.File` or validated JSON output; `validate` has no `-dir` flag. It
 resolves and reads every file referenced by
@@ -80,12 +82,12 @@ with code `1` and an error naming the flow, step, reference path, and reason,
 without creating any run artifacts.
 
 `run` uses `-dir` as the project root for relative `.File` references and reads
-each referenced file again when each step prompt is rendered. Flow and output
-configuration are validated before the run is created: an invalid `output`
-contract or template `.JSON` reference fails `run` with exit code `1` and only
-an error on stderr, without calling the harness, writing a run report, or
-creating `.alurai/runs/`. At runtime, a step whose final output does not
-satisfy its validated JSON contract fails fast (exit code `1`); with
+each referenced file again when each step prompt is rendered. Flow, `output`,
+and `route` configuration are validated before the run is created: an invalid
+`output`/`route` contract or template `.JSON`/`.Loop` reference fails `run` with
+exit code `1` and only an error on stderr, without calling the harness, writing
+a run report, or creating `.alurai/runs/`. At runtime, a step whose final output
+does not satisfy its validated JSON contract fails fast (exit code `1`); with
 `-save-output` its four step artifacts are still written (including the raw
 invalid output), while `run.json`, logs, stderr, and the failure report remain
 free of raw output/field values/undeclared field names.
@@ -99,12 +101,26 @@ validated required fields to later prompts via `.Steps.<id>.JSON.<field>`. See
 fields, strict parsing rules, dry-run values, template access, failure behavior,
 and privacy notes. No new CLI flags or subcommands are added; `validate` and
 `run` enforce the same contract, and `/run-flow` inherits the behavior through
-the engine. Routing, loops, retry, `type: shell`, and full JSON Schema are not
-supported.
+the engine.
+
+## Bounded routing and loops
+
+A step with a JSON `output` contract may declare `route` entries that jump back
+to an earlier step when validated fields match (`when`), up to `max_rounds` per
+route entry. The target step receives the reviewer context through `.Loop.From`,
+`.Loop.Round`, and `.Loop.Outcome.<required-field>`. No new CLI flags are added;
+`validate` checks route configuration offline before reading `.File`, and `run`
+executes the bounded loop with per-attempt artifacts, additive `run.json` fields
+(`attempt`, `loop_from`, `loop_round`), and safe operational logs. See
+[Write flows](02-writing-flows.md#bounded-routing-and-loops-route) for syntax,
+validation, template rules, sequential rework behavior, failure semantics, and
+privacy notes. Not supported: `type: shell`, retries for step failures,
+forward/free `goto`, conditions referencing other steps, OR conditions, human
+approval gates, and full JSON Schema.
 
 `run` reports and artifacts can contain raw model output (including validated
-JSON values) on success or with `-save-output`; treat `.alurai/runs/` and the
-report as sensitive local data.
+JSON values and loop feedback) on success or with `-save-output`; treat
+`.alurai/runs/` and the report as sensitive local data.
 
 ## `install-command` flags
 

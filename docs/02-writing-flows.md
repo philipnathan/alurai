@@ -28,9 +28,9 @@ alurai validate
 ## Complete example
 
 A complete flow using every currently supported field (`version`, `name`,
-`steps`, `id`, `type`, `prompt`, optional `agent`, optional `model`, and
-optional `output`) and every prompt variable. A copy is in
-[`examples/flow-complete.yaml`](../examples/flow-complete.yaml):
+`steps`, `id`, `type`, `prompt`, optional `agent`, optional `model`, optional
+`output`, and optional `route`) and every prompt variable, including `.Loop`.
+A copy is in [`examples/flow-complete.yaml`](../examples/flow-complete.yaml):
 
 ```yaml
 # Complete example of every flow field currently supported by Alurai.
@@ -51,6 +51,12 @@ optional `output`) and every prompt variable. A copy is in
 # Optional: validate a step's final JSON answer with `output` and use the
 # declared required fields in later prompts via `.Steps.<id>.JSON.<field>`.
 # Alurai does not add JSON instructions to the prompt; write them here.
+#
+# Optional: route a review step back to an earlier step based on validated JSON
+# fields. `goto` may only target an earlier step, `max_rounds` bounds the number
+# of jumps per route entry, and the target step reads the reviewer's feedback
+# through `.Loop.From`, `.Loop.Round`, and `.Loop.Outcome.<field>`. Guard the
+# rework branch so dry-run validation passes with the zero loop context.
 version: 1
 name: plan-implement-review
 steps:
@@ -66,9 +72,21 @@ steps:
     agent: build
     model: opencode-go/deepseek-v4.1-flash
     prompt: |
+      {{- if eq .Loop.From "qa" }}
+      QA rejected the previous implementation (QA rework round {{ .Loop.Round }}).
+      Fix the following feedback without breaking existing changes:
+
+      {{ .Loop.Outcome.feedback }}
+      {{- else if eq .Loop.From "security" }}
+      Security review rejected the previous implementation (security rework round {{ .Loop.Round }}).
+      Fix the following findings without breaking the previous QA fixes:
+
+      {{ .Loop.Outcome.feedback }}
+      {{- else }}
       Implement the following plan in the current project:
 
       {{ .Steps.plan.Output }}
+      {{- end }}
   - id: review
     type: agent
     prompt: |
@@ -96,14 +114,49 @@ steps:
             enum: [pass, changes_requested]
           feedback:
             type: string
+    route:
+      - when:
+          verdict: changes_requested
+        goto: implement
+        max_rounds: 3
+  - id: security
+    type: agent
+    prompt: |
+      Review the implementation for security issues.
+
+      Original request:
+      {{ .Input }}
+
+      Implementation:
+      {{ .Steps.implement.Output }}
+
+      Answer with ONLY one JSON object and no markdown or code fence:
+      {"verdict": "pass" | "changes_requested", "feedback": "..."}
+    output:
+      format: json
+      schema:
+        type: object
+        required: [verdict, feedback]
+        properties:
+          verdict:
+            type: string
+            enum: [pass, changes_requested]
+          feedback:
+            type: string
+    route:
+      - when:
+          verdict: changes_requested
+        goto: implement
+        max_rounds: 2
   - id: report
     type: agent
     prompt: |
       Summarize the review result for the original request:
       {{ .Input }}
 
-      Verdict: {{ .Steps.review.JSON.verdict }}
-      Feedback: {{ .Steps.review.JSON.feedback }}
+      Review verdict: {{ .Steps.review.JSON.verdict }}
+      Review feedback: {{ .Steps.review.JSON.feedback }}
+      Security verdict: {{ .Steps.security.JSON.verdict }}
 
       Return a concise summary for the user.
 ```
@@ -111,7 +164,9 @@ steps:
 `agent` and `model` are optional and must exist in your OpenCode environment
 (`opencode models`); omit them to use OpenCode's default agent and model.
 `type: agent` is currently the only supported step type. `output` is optional;
-see [Validated JSON output](#validated-json-output-output).
+see [Validated JSON output](#validated-json-output-output). `route` is optional
+and requires an `output` contract; see
+[Bounded routing and loops](#bounded-routing-and-loops-route).
 
 > **Permissions for implementation steps:** in terminal mode each step runs
 > through `opencode run`, which cannot prompt for permissions. If a step needs
@@ -136,6 +191,7 @@ see [Validated JSON output](#validated-json-output-output).
 | `steps[].agent` | no | OpenCode default | passthrough string to `--agent` |
 | `steps[].model` | no | OpenCode default | `provider/model` format; see `opencode models` |
 | `steps[].output` | no | – | validated JSON output contract (`format: json` + `schema`); see [Validated JSON output](#validated-json-output-output) |
+| `steps[].route` | no | – | bounded routing rules evaluated after validated JSON output; see [Bounded routing and loops](#bounded-routing-and-loops-route) |
 
 ## Prompt variables and helpers
 
@@ -147,15 +203,18 @@ the following data fields and one explicit file helper:
 | `{{ .Input }}` | string | The `-input` flag value in the terminal, or the input text from `/run-flow`. Empty string when omitted or when `/run-flow` is used without input. | Every step |
 | `{{ .Steps.<id>.Output }}` | string | The raw assistant text output of an earlier step whose `id` is `<id>`. Replace `<id>` with that step's id (for example `{{ .Steps.plan.Output }}`). | Only steps after `<id>` |
 | `{{ .Steps.<id>.JSON.<field> }}` | string / bool / string-based number | A declared **required** field of a validated JSON output of an earlier step whose `id` is `<id>` and whose `output.format` is `json`. Use `{{ index .Steps.<id>.JSON "field-name" }}` for non-identifier field names. | Only steps after `<id>` with an `output` contract |
+| `{{ .Loop.From }}` | string | Step id of the reviewer that triggered the most recent route jump (`""` before any jump). | Every step; zero value during `validate` |
+| `{{ .Loop.Round }}` | integer | 1-based round for the route entry that triggered the most recent jump (`0` before any jump). | Every step; zero value during `validate` |
+| `{{ .Loop.Outcome.<field> }}` | string / bool / string-based number | A declared **required** field from the validated JSON output of the step that triggered the most recent jump. Use `{{ index .Loop.Outcome "field-name" }}` for non-identifier names. | Every step; empty object during `validate` |
 | `{{ .File "path" }}` | string | The literal content of the explicitly named file (see [Including files in prompts](#including-files-in-prompts-file)). | Every step |
 
 - Forward references, self-references, or unknown ids are rejected during
   `validate` / render.
-- `.Steps` is a map of previously completed steps; there are no other
-  built-in variables (no environment variables, run metadata, or arbitrary
-  fields). Standard Go `text/template` control syntax works, including existing
-  `.Steps` forms such as `{{ $.Steps.plan.Output }}`,
-  `{{ with .Steps.plan }}{{ .Output }}{{ end }}`,
+- `.Steps` is a map of previously completed steps. `.Loop` holds the latest
+  route context; there are no other built-in variables (no environment
+  variables, run metadata, or arbitrary fields). Standard Go `text/template`
+  control syntax works, including existing `.Steps` forms such as
+  `{{ $.Steps.plan.Output }}`, `{{ with .Steps.plan }}{{ .Output }}{{ end }}`,
   `{{ index .Steps "plan" }}`, `{{ len .Steps }}`, and `{{ range .Steps }}`.
   Contextual dot inside `with`/`range` works normally, for example
   `{{ with .Input }}{{ . }}{{ end }}`,
@@ -165,6 +224,10 @@ the following data fields and one explicit file helper:
   `if`, which does not rebind dot, `printf "%v" .`, aliasing the root) is
   rejected so validated JSON values and loaded `.File` contents are not dumped;
   formatting a whole step output or the `.Steps` map also redacts JSON fields.
+  `.Loop` access is similarly fail-closed: only `.Loop.From`, `.Loop.Round`,
+  `.Loop.Outcome.<field>`, and `index .Loop.Outcome "<literal-field>"` are
+  allowed; printing/aliasing/iterating `.Loop` or `.Loop.Outcome`, dynamic keys,
+  chains, and `with`/`range` over those objects are rejected.
 - Literal `{{` in the flow prompt must be escaped as `{{ "{{" }}`.
 
 ## Validated JSON output (`output`)
@@ -235,8 +298,8 @@ steps:
 
 This is a deliberately small subset, not full JSON Schema. There are no nested
 objects/arrays, `$ref`, `oneOf`/`anyOf`, `pattern`, `format`, numeric or string
-bounds, or type coercion. Routing, loops/goto, retries, and `type: shell` are
-not part of this feature.
+bounds, or type coercion. Bounded routing back to an earlier step is provided
+separately by `route`; retries and `type: shell` are not part of this feature.
 
 ### Strict parsing and runtime validation
 
@@ -334,6 +397,185 @@ creating run artifacts.
   Treat `.alurai/runs/` as sensitive local data and keep `-save-output` off
   unless you need artifacts.
 
+## Bounded routing and loops (`route`)
+
+A step with `output: {format: json, schema: ...}` may declare an optional
+`route` array. After the step succeeds and its JSON output is validated, Alurai
+evaluates the routes in declaration order. The first route whose `when`
+conditions all match (AND) decides whether to jump back to an earlier step.
+This enables bounded QA → developer and security → developer loops within one
+run:
+
+```yaml
+name: qa-rework
+steps:
+  - id: implement
+    prompt: |
+      {{- if eq .Loop.From "qa" }}
+      Fix the QA feedback (round {{ .Loop.Round }}):
+      {{ .Loop.Outcome.feedback }}
+      {{- else }}
+      Implement: {{ .Input }}
+      {{- end }}
+  - id: qa
+    prompt: |
+      Review the implementation and answer with ONLY one JSON object:
+      {"verdict": "pass" | "changes_requested", "feedback": "..."}
+      {{ .Steps.implement.Output }}
+    output:
+      format: json
+      schema:
+        required: [verdict, feedback]
+        properties:
+          verdict:
+            type: string
+            enum: [pass, changes_requested]
+          feedback:
+            type: string
+    route:
+      - when: { verdict: changes_requested }
+        goto: implement
+        max_rounds: 3
+```
+
+### `route` fields and validation
+
+`route` is optional per step. When present it must be a non-empty array; each
+entry must be a mapping with exactly `when`, `goto`, and `max_rounds`. Unknown
+or duplicate YAML keys, unknown fields in `when`, and missing fields are
+rejected with the step context, configuration path, and YAML line/column.
+
+- `route` is allowed only on a step with `output.format: json`. A step without
+  a JSON output contract (or with another format) is rejected before any run
+  is created.
+- `when` is a non-empty mapping from field name to a literal scalar value. Each
+  key must be a property declared in the step's `output.schema.properties` and
+  listed in `schema.required`. Optional or unknown fields are rejected.
+- `when` values must match the property type:
+  - `string`: exact string; if the property declares `enum`, the value must be
+    one of the enum members.
+  - `boolean`: exact YAML boolean.
+  - `number` / `integer`: decimal number literals. For `integer`, the literal
+    must be mathematically integral (`1`, `1.0`, `1e0`, and `150e-1` are
+    integers; `1.5` is not). Non-decimal forms such as hex, underscores, `NaN`,
+    and infinity are rejected.
+- `null`, arrays, objects, duplicate keys, and type mismatches are rejected.
+- `goto` must be the id of an existing step that appears **earlier** in the
+  flow. Self-targets, forward targets, and unknown ids are rejected.
+- `max_rounds` must be a positive YAML integer (`> 0`); `0`, negative values,
+  strings, floats, booleans, and `null` are rejected.
+
+All route configuration is validated in a pre-pass together with `output`
+contracts, before any prompt is rendered or any `{{ .File "path" }}` is read.
+Invalid route configuration therefore fails `validate` and `run` before model
+calls, `.File` reads, or run artifacts.
+
+At runtime, conditions are compared exactly per type with no trimming, case
+folding, or string/boolean/number coercion: `"1"` does not match `1`, and
+`true` does not match `"true"`. Numbers are compared numerically and exactly
+without `float64` conversion, so `1`, `1.0`, and `1e0` match each other while
+large integers that differ are not treated as equal.
+
+### `.Loop` template context and guards
+
+When a route jumps back, Alurai sets the loop context from the triggering
+reviewer's attempt:
+
+- `.Loop.From` is the triggering step id (`"qa"` or `"security"`).
+- `.Loop.Round` is the 1-based count for that route entry (`1` through
+  `max_rounds`).
+- `.Loop.Outcome` is the validated JSON object of the triggering attempt,
+  containing only its declared `required` fields (the same fields as
+  `.Steps.<id>.JSON`). Optional and undeclared fields are never exposed.
+
+The context persists for following steps until the next route jump replaces it.
+Before any jump it is the zero value: `From=""`, `Round=0`, and an empty
+`Outcome`. `.Steps.<id>.Output` and `.Steps.<id>.JSON` continue to point to the
+latest execution of each step.
+
+Allowed template access is `.Loop.From`, `.Loop.Round`,
+`.Loop.Outcome.<field>`, and `index .Loop.Outcome "<literal-field>"` for
+non-identifier field names. Printing/aliasing/writing the whole `.Loop` or
+`.Loop.Outcome`, `with`/`range` over those objects, dynamic keys, chains, and
+access through variables/aliases are rejected fail-closed. Missing fields fail
+safely through `missingkey=error`/`index` without leaking values.
+
+During `validate`, templates are dry-run with the zero loop context. Guard
+rework branches so the dry run does not evaluate `.Loop.Outcome` fields that
+are absent before the first jump:
+
+```yaml
+{{- if eq .Loop.From "qa" }}
+{{ .Loop.Outcome.feedback }}
+{{- else }}
+{{ .Input }}
+{{- end }}
+```
+
+An unguarded `{{ .Loop.Outcome.feedback }}` fails safely during `validate`.
+`validate` remains offline and never creates run artifacts.
+
+### Execution semantics, counters, and `max_rounds`
+
+- Execution is index-based. After a successful step with validated JSON, routes
+  are evaluated in YAML order; the first matching entry is used. If no route
+  matches, execution continues to the next step.
+- Each route entry has its own counter identified by step position plus route
+  position. Counters start at 0, persist for the whole run, and are not reset by
+  jumps or repeated executions.
+- `max_rounds: N` allows at most N jumps. If the first matching route's counter
+  has already reached `max_rounds`, the run fails immediately with a safe error
+  such as `step #2 "qa": route to "implement" exceeded max_rounds (3)`. The
+  target and following steps do not run, the triggering step remains recorded
+  as `succeeded`, `failed_step` names the triggering step, and later route
+  entries are not evaluated.
+- A successful jump increments the counter, sets `.Loop` (`From`, `Round`,
+  `Outcome`), and jumps to the `goto` step. Execution then continues
+  sequentially from there. Because execution is sequential, after a security
+  rework the flow runs QA again before security runs again. For example, with
+  `implement → qa → security` and both reviewers routing back to `implement`:
+  QA rejects, implement reworks, QA passes, security rejects, implement reworks
+  again, QA runs again, then security runs again.
+- Step failure (harness error, timeout, cancellation, empty output, or invalid
+  JSON output) remains fail-fast: routes are not evaluated, there is no retry,
+  and following steps do not run.
+
+### Attempts, artifacts, `run.json`, report, and privacy
+
+Every execution of a step is a separate attempt (1-based per step id) and is
+recorded separately in order:
+
+- With `-save-output`, attempt 1 keeps `NN_<id>.prompt.txt`,
+  `NN_<id>.output.txt`, `NN_<id>.events.ndjson`, and `NN_<id>.stderr.txt`.
+  Attempt N ≥ 2 uses `NN_<id>.attempt-N.prompt.txt` and the same suffix for
+  output, events, and stderr, so attempts never overwrite each other. Without
+  `-save-output`, no artifacts or `.alurai/runs/` folder are created.
+- `run.json` `steps[]` has one entry per attempt in execution order (the same
+  step id may appear multiple times). Existing fields are preserved and
+  `attempt` (1-based per step id), `loop_from`, and `loop_round` are added
+  additively; `attempts` remains `1` per entry and `version` remains `1`. The
+  `flow.yaml` snapshot remains the raw flow bytes.
+- The report's `steps:` line lists every attempt in execution order; a flow
+  without routes keeps the same report format.
+- Logs contain only operational metadata (`step_id`, `step_index`, `attempt`,
+  `loop_from`, `loop_round`, `route_index`, `target`, `round`, `max_rounds`).
+  They never contain prompt text, `.File` content, raw model output, NDJSON,
+  OpenCode stderr, JSON field values, or `.Loop.Outcome` values. The
+  `max_rounds` error includes only the step context, target id, and limit.
+  Prompt/output artifacts and the success report's `output:` section may still
+  contain sensitive model data.
+
+### Safety limits
+
+`route` supports only backward jumps to earlier steps with exact value
+conditions. It does not provide `type: shell`, retries for execution failures,
+forward/free `goto`, conditions that reference other steps' outputs, OR
+conditions or expressions, parallel review, or human approval gates. Schema
+validation checks shape/types/enum only and does **not** sanitize string
+content: `feedback` and other required fields are untrusted model data and can
+contain prompt injection. Keep rework prompts guarded, limit `max_rounds`, and
+treat reviewer verdicts as model claims rather than security guarantees.
+
 ## Including files in prompts (`.File`)
 
 Use `{{ .File "path" }}` inside `steps[].prompt` to include an explicitly named
@@ -405,16 +647,19 @@ Details:
 
 - YAML is decoded strictly: unknown fields are rejected; only one YAML document
   is allowed.
-- `output` contracts (format, schema subset, `required`, `enum`, duplicate
-  YAML keys, unknown YAML fields, and field names) are validated with step
-  context and YAML line/column locations. Validation errors make both `validate`
-  and `run` exit with code `1`; `run` fails before creating a run or calling the
-  harness.
+- `output` contracts and `route` configuration (format, schema subset,
+  `required`, `enum`, `when`, `goto`, `max_rounds`, duplicate YAML keys, unknown
+  YAML fields, and field names) are validated with step context and YAML
+  line/column locations. Route validation runs in a pre-pass before prompts are
+  rendered or `.File` references are read. Validation errors make both
+  `validate` and `run` exit with code `1`; `run` fails before creating a run or
+  calling the harness.
 - `validate` dry-run renders every step prompt with sample JSON values for
-  required fields of previous steps and rejects invalid `.JSON` references
-  (optional/undeclared fields, steps without contracts, self/forward
-  references, whole-object access, and dynamic keys) as well as invalid `.File`
-  uses, without calling OpenCode or a model and without creating run artifacts.
+  required fields of previous steps and the zero `.Loop` context, and rejects
+  invalid `.JSON`/`.Loop` references (optional/undeclared fields, steps without
+  contracts, self/forward references, whole-object access, and dynamic keys) as
+  well as invalid `.File` uses, without calling OpenCode or a model and without
+  creating run artifacts.
 - `validate` reads and checks every file referenced by `.File` in every step,
   without calling OpenCode or a model and without creating run artifacts. It
   uses the current working directory as the project root for relative paths.

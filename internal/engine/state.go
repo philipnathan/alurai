@@ -26,13 +26,16 @@ type RunMeta struct {
 	Input    string
 }
 
-// StepRecord is the state of one step saved to run.json.
+// StepRecord is the state of one step attempt saved to run.json.
 type StepRecord struct {
 	Index      int
 	ID         string
 	Type       string
 	Status     RunStatus
 	Attempts   int
+	Attempt    int
+	LoopFrom   string
+	LoopRound  int
 	Agent      string
 	Model      string
 	SessionID  string
@@ -57,6 +60,7 @@ type StepEnv struct {
 	Dir     string
 	Input   string
 	Steps   map[string]flow.StepOutput
+	Loop    flow.LoopContext
 	Harness Harness
 }
 
@@ -99,9 +103,20 @@ type RunResult struct {
 	Output     string
 }
 
-// ArtifactFiles returns the standard artifact file names for a step:
-// NN_<id>.prompt.txt, NN_<id>.output.txt, NN_<id>.events.ndjson, NN_<id>.stderr.txt.
+// ArtifactFiles returns the standard artifact file names for a step attempt 1:
+// NN_<id>.prompt.txt, NN_<id>.output.txt, NN_<id>.events.ndjson,
+// NN_<id>.stderr.txt.
 func ArtifactFiles(index int, id string) (prompt, output, raw, stderr string) {
+	return ArtifactFilesForAttempt(index, id, 1)
+}
+
+// ArtifactFilesForAttempt returns the artifact file names for one attempt.
+// Attempt 1 keeps the original unsuffixed names; attempt N >= 2 uses the
+// NN_<id>.attempt-N prefix so repeated executions never overwrite each other.
+func ArtifactFilesForAttempt(index int, id string, attempt int) (prompt, output, raw, stderr string) {
 	prefix := fmt.Sprintf("%02d_%s", index, id)
+	if attempt >= 2 {
+		prefix = fmt.Sprintf("%s.attempt-%d", prefix, attempt)
+	}
 	return prefix + ".prompt.txt", prefix + ".output.txt", prefix + ".events.ndjson", prefix + ".stderr.txt"
 }

@@ -12,6 +12,10 @@ func invalidJSONUse(reason string) error {
 	return fmt.Errorf("invalid use of .JSON: %s", reason)
 }
 
+func invalidLoopUse(reason string) error {
+	return fmt.Errorf("invalid use of .Loop: %s", reason)
+}
+
 // validateJSONActions walks every parsed template tree and enforces a
 // fail-closed whitelist for .Steps/.JSON access:
 //
@@ -168,15 +172,100 @@ func (w *jsonActionWalker) checkField(ident []string) error {
 	if ident[0] == "Steps" {
 		return w.checkStepsParts(ident[1:])
 	}
+	if ident[0] == "Loop" {
+		return w.checkLoopParts(ident[1:])
+	}
 	for _, part := range ident {
-		if part == "JSON" {
+		if part == "JSON" || part == "Steps" {
 			return invalidJSONUse("access through aliases or non-standard paths is not allowed")
 		}
-		if part == "Steps" {
-			return invalidJSONUse("access through aliases or non-standard paths is not allowed")
+		if part == "Loop" || part == "Outcome" {
+			return invalidLoopUse("access through aliases or non-standard paths is not allowed")
 		}
 	}
 	return nil
+}
+
+// checkLoopParts enforces the fail-closed whitelist for .Loop access:
+// .Loop.From, .Loop.Round, and .Loop.Outcome.<field> are allowed by shape.
+// Printing or aliasing .Loop or .Loop.Outcome, unknown subfields, and deeper
+// chains are rejected. Field availability in Outcome is checked at runtime by
+// missingkey=error and safeIndex.
+func (w *jsonActionWalker) checkLoopParts(parts []string) error {
+	switch len(parts) {
+	case 0:
+		return invalidLoopUse("printing or aliasing the whole .Loop object is not allowed")
+	case 1:
+		switch parts[0] {
+		case "From", "Round":
+			return nil
+		case "Outcome":
+			return invalidLoopUse("printing or aliasing the whole .Loop.Outcome object is not allowed; reference a declared required field")
+		default:
+			return invalidLoopUse("only .Loop.From, .Loop.Round, and .Loop.Outcome.<required-field> are supported")
+		}
+	case 2:
+		if parts[0] == "Outcome" {
+			return nil
+		}
+		return invalidLoopUse("only .Loop.From, .Loop.Round, and .Loop.Outcome.<required-field> are supported")
+	default:
+		return invalidLoopUse("access through nested fields or aliases is not allowed")
+	}
+}
+
+func loopPartsFromNode(n parse.Node) ([]string, bool) {
+	switch n := n.(type) {
+	case *parse.FieldNode:
+		if len(n.Ident) > 0 && n.Ident[0] == "Loop" {
+			return n.Ident[1:], true
+		}
+	case *parse.VariableNode:
+		if len(n.Ident) >= 2 && n.Ident[0] == "$" && n.Ident[1] == "Loop" {
+			return n.Ident[2:], true
+		}
+	}
+	return nil, false
+}
+
+func nodeMentionsLoop(n parse.Node) bool {
+	switch n := n.(type) {
+	case *parse.FieldNode:
+		for _, part := range n.Ident {
+			if part == "Loop" || part == "Outcome" {
+				return true
+			}
+		}
+	case *parse.VariableNode:
+		for _, part := range n.Ident[1:] {
+			if part == "Loop" || part == "Outcome" {
+				return true
+			}
+		}
+	case *parse.ChainNode:
+		for _, part := range n.Field {
+			if part == "Loop" || part == "Outcome" {
+				return true
+			}
+		}
+		return nodeMentionsLoop(n.Node)
+	case *parse.PipeNode:
+		if n == nil {
+			return false
+		}
+		for _, cmd := range n.Cmds {
+			if nodeMentionsLoop(cmd) {
+				return true
+			}
+		}
+	case *parse.CommandNode:
+		for _, arg := range n.Args {
+			if nodeMentionsLoop(arg) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // checkStepsParts validates a legacy or JSON path below `.Steps`. Existing
@@ -321,9 +410,15 @@ func (w *jsonActionWalker) walk(n parse.Node) error {
 			if n.Ident[1] == "Steps" {
 				return w.checkStepsParts(n.Ident[2:])
 			}
+			if n.Ident[1] == "Loop" {
+				return w.checkLoopParts(n.Ident[2:])
+			}
 			for _, part := range n.Ident[1:] {
 				if part == "Steps" || part == "JSON" {
 					return invalidJSONUse("access through variables or aliases is not allowed")
+				}
+				if part == "Loop" || part == "Outcome" {
+					return invalidLoopUse("access through variables or aliases is not allowed")
 				}
 			}
 			return nil
@@ -332,6 +427,9 @@ func (w *jsonActionWalker) walk(n parse.Node) error {
 			if part == "Steps" || part == "JSON" {
 				return invalidJSONUse("access through variables or aliases is not allowed")
 			}
+			if part == "Loop" || part == "Outcome" {
+				return invalidLoopUse("access through variables or aliases is not allowed")
+			}
 		}
 		return nil
 	case *parse.ChainNode:
@@ -339,6 +437,12 @@ func (w *jsonActionWalker) walk(n parse.Node) error {
 			if part == "Steps" || part == "JSON" {
 				return invalidJSONUse("access through chained expressions is not allowed")
 			}
+			if part == "Loop" || part == "Outcome" {
+				return invalidLoopUse("access through chained expressions is not allowed")
+			}
+		}
+		if nodeMentionsLoop(n.Node) {
+			return invalidLoopUse("access through chained expressions is not allowed")
 		}
 		return w.walk(n.Node)
 	default:
@@ -392,6 +496,22 @@ func (w *jsonActionWalker) walkCommand(c *parse.CommandNode) error {
 
 func (w *jsonActionWalker) walkIndexCommand(c *parse.CommandNode) error {
 	if len(c.Args) >= 2 {
+		if parts, ok := loopPartsFromNode(c.Args[1]); ok {
+			// The only allowed index form for .Loop is
+			// index .Loop.Outcome "<literal field>". Every other .Loop target
+			// (whole objects, scalar fields, Outcome fields, extra args) is
+			// rejected fail-closed.
+			if len(parts) == 1 && parts[0] == "Outcome" {
+				if len(c.Args) != 3 {
+					return invalidLoopUse("index on .Loop.Outcome requires exactly one string literal field name")
+				}
+				if _, ok := c.Args[2].(*parse.StringNode); !ok {
+					return invalidLoopUse("index on .Loop.Outcome requires a string literal field name")
+				}
+				return nil
+			}
+			return invalidLoopUse(`only index .Loop.Outcome "<literal-field>" is allowed`)
+		}
 		if parts, ok := stepsPartsFromNode(c.Args[1]); ok {
 			// index .Steps.<id>.JSON "<literal field>"
 			if len(parts) == 2 && parts[1] == "JSON" {

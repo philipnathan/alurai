@@ -16,6 +16,12 @@
 # Optional: validate a step's final JSON answer with `output` and use the
 # declared required fields in later prompts via `.Steps.<id>.JSON.<field>`.
 # Alurai does not add JSON instructions to the prompt; write them here.
+#
+# Optional: route a review step back to an earlier step based on validated JSON
+# fields. `goto` may only target an earlier step, `max_rounds` bounds the number
+# of jumps per route entry, and the target step reads the reviewer's feedback
+# through `.Loop.From`, `.Loop.Round`, and `.Loop.Outcome.<field>`. Guard the
+# rework branch so dry-run validation passes with the zero loop context.
 version: 1
 name: plan-implement-review
 steps:
@@ -31,9 +37,21 @@ steps:
     agent: build
     model: opencode-go/deepseek-v4.1-flash
     prompt: |
+      {{- if eq .Loop.From "qa" }}
+      QA rejected the previous implementation (QA rework round {{ .Loop.Round }}).
+      Fix the following feedback without breaking existing changes:
+
+      {{ .Loop.Outcome.feedback }}
+      {{- else if eq .Loop.From "security" }}
+      Security review rejected the previous implementation (security rework round {{ .Loop.Round }}).
+      Fix the following findings without breaking the previous QA fixes:
+
+      {{ .Loop.Outcome.feedback }}
+      {{- else }}
       Implement the following plan in the current project:
 
       {{ .Steps.plan.Output }}
+      {{- end }}
   - id: review
     type: agent
     prompt: |
@@ -61,13 +79,48 @@ steps:
             enum: [pass, changes_requested]
           feedback:
             type: string
+    route:
+      - when:
+          verdict: changes_requested
+        goto: implement
+        max_rounds: 3
+  - id: security
+    type: agent
+    prompt: |
+      Review the implementation for security issues.
+
+      Original request:
+      {{ .Input }}
+
+      Implementation:
+      {{ .Steps.implement.Output }}
+
+      Answer with ONLY one JSON object and no markdown or code fence:
+      {"verdict": "pass" | "changes_requested", "feedback": "..."}
+    output:
+      format: json
+      schema:
+        type: object
+        required: [verdict, feedback]
+        properties:
+          verdict:
+            type: string
+            enum: [pass, changes_requested]
+          feedback:
+            type: string
+    route:
+      - when:
+          verdict: changes_requested
+        goto: implement
+        max_rounds: 2
   - id: report
     type: agent
     prompt: |
       Summarize the review result for the original request:
       {{ .Input }}
 
-      Verdict: {{ .Steps.review.JSON.verdict }}
-      Feedback: {{ .Steps.review.JSON.feedback }}
+      Review verdict: {{ .Steps.review.JSON.verdict }}
+      Review feedback: {{ .Steps.review.JSON.feedback }}
+      Security verdict: {{ .Steps.security.JSON.verdict }}
 
       Return a concise summary for the user.

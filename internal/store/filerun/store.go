@@ -62,6 +62,9 @@ type stepState struct {
 	Type       string `json:"type"`
 	Status     string `json:"status"`
 	Attempts   int    `json:"attempts"`
+	Attempt    int    `json:"attempt"`
+	LoopFrom   string `json:"loop_from"`
+	LoopRound  int    `json:"loop_round"`
 	Agent      string `json:"agent"`
 	Model      string `json:"model"`
 	SessionID  string `json:"session_id"`
@@ -100,7 +103,7 @@ func formatTimestamp(t time.Time) string {
 // existing one), writes the flow.yaml snapshot, and writes the initial run.json
 // with status running.
 func (s *Store) CreateRun(meta engine.RunMeta) (string, error) {
-	if err := os.MkdirAll(s.runsDir(), 0o755); err != nil {
+	if err := os.MkdirAll(s.runsDir(), 0o700); err != nil {
 		return "", fmt.Errorf("failed to create runs directory: %w", err)
 	}
 
@@ -113,7 +116,7 @@ func (s *Store) CreateRun(meta engine.RunMeta) (string, error) {
 			return "", err
 		}
 		d := s.runDir(id)
-		err = os.Mkdir(d, 0o755)
+		err = os.Mkdir(d, 0o700)
 		if err == nil {
 			runID, dir, created = id, d, true
 			break
@@ -135,7 +138,7 @@ func (s *Store) CreateRun(meta engine.RunMeta) (string, error) {
 	}()
 
 	snapshotPath := filepath.Join(dir, flowSnapsh)
-	if err := os.WriteFile(snapshotPath, meta.FlowYAML, 0o644); err != nil {
+	if err := os.WriteFile(snapshotPath, meta.FlowYAML, 0o600); err != nil {
 		return "", fmt.Errorf("failed to write snapshot %s: %w", flowSnapsh, err)
 	}
 
@@ -170,7 +173,7 @@ func (s *Store) OpenLog(runID string) (io.WriteCloser, error) {
 	if !info.IsDir() {
 		return nil, fmt.Errorf("run path %q is not a directory", runID)
 	}
-	f, err := os.OpenFile(filepath.Join(dir, logFileName), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	f, err := os.OpenFile(filepath.Join(dir, logFileName), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 	if err != nil {
 		return nil, fmt.Errorf("failed to open %s: %w", logFileName, err)
 	}
@@ -192,7 +195,7 @@ func (s *Store) RecordStep(runID string, rec engine.StepRecord, art engine.StepA
 		return err
 	}
 
-	promptFile, outputFile, rawFile, stderrFile := engine.ArtifactFiles(rec.Index, rec.ID)
+	promptFile, outputFile, rawFile, stderrFile := engine.ArtifactFilesForAttempt(rec.Index, rec.ID, rec.Attempt)
 	files := []struct {
 		name string
 		data []byte
@@ -203,7 +206,7 @@ func (s *Store) RecordStep(runID string, rec engine.StepRecord, art engine.StepA
 		{stderrFile, art.Stderr},
 	}
 	for _, f := range files {
-		if err := os.WriteFile(filepath.Join(dir, f.name), f.data, 0o644); err != nil {
+		if err := os.WriteFile(filepath.Join(dir, f.name), f.data, 0o600); err != nil {
 			return fmt.Errorf("failed to write artifact %s: %w", f.name, err)
 		}
 	}
@@ -214,6 +217,9 @@ func (s *Store) RecordStep(runID string, rec engine.StepRecord, art engine.StepA
 		Type:       rec.Type,
 		Status:     string(rec.Status),
 		Attempts:   rec.Attempts,
+		Attempt:    rec.Attempt,
+		LoopFrom:   rec.LoopFrom,
+		LoopRound:  rec.LoopRound,
 		Agent:      rec.Agent,
 		Model:      rec.Model,
 		SessionID:  rec.SessionID,
@@ -299,7 +305,7 @@ func (s *Store) writeState(dir string, state runState) error {
 	if err := tmp.Close(); err != nil {
 		return fmt.Errorf("failed to close temporary %s file: %w", runFileName, err)
 	}
-	if err := os.Chmod(tmpName, 0o644); err != nil {
+	if err := os.Chmod(tmpName, 0o600); err != nil {
 		return fmt.Errorf("failed to set permissions on %s: %w", runFileName, err)
 	}
 	if err := os.Rename(tmpName, filepath.Join(dir, runFileName)); err != nil {

@@ -27,6 +27,9 @@ func safeTemplateExecError(err error) error {
 		return fmt.Errorf("template %q execution failed at line %s, column %s: map has no entry for key %q", m[1], m[2], m[3], m[4])
 	}
 	if strings.Contains(msg, "error calling index: invalid use of .JSON:") {
+		if strings.Contains(msg, ".Loop.Outcome") {
+			return errors.New("invalid use of .Loop: field is not available in validated JSON output")
+		}
 		return errors.New("invalid use of .JSON: field is not available in validated JSON output")
 	}
 	if strings.Contains(msg, "invalid use of .File: referenced path was not loaded for this render") {
@@ -96,6 +99,9 @@ func Render(tmpl string, data TemplateData) (string, error) {
 
 	if data.Steps == nil {
 		data.Steps = map[string]StepOutput{}
+	}
+	if data.Loop.Outcome == nil {
+		data.Loop.Outcome = JSONObject{}
 	}
 	var buf bytes.Buffer
 	if err := t.Execute(&buf, data); err != nil {
