@@ -3,7 +3,7 @@
 ```text
 alurai validate [-flow string] [flow.yaml]
 alurai run [-input string] [-dir string] [-timeout duration] [-harness string] [-bin string] [-log-level string] [-parent-session string] [-save-output] [-flow string] [flow.yaml]
-alurai resume [-dir string] [-timeout duration] [-log-level string] [-save-output] [-parent-session string] [-check] [run-id]
+alurai resume [-dir string] [-timeout duration] [-log-level string] [-save-output] [-parent-session string] [-check] [-continue | -feedback string] [run-id]
 alurai install-command [-dir string] [-global] [-force]
 ```
 
@@ -22,18 +22,21 @@ alurai run --input="task" --save-output
 Rules:
 
 - **Value flags** (`-input`, `-dir`, `-timeout`, `-harness`, `-bin`,
-  `-log-level`, `-parent-session`, `-flow`) accept both a space and `=`:
-  `--flow bugfix.yaml` or `--flow=bugfix.yaml`; `-input "x"` or `-input=x`.
-- **Boolean flags** (`-save-output`, `-check`, `-global`, `-force`) take no
-  separate value: write `--save-output` or `-save-output`. On the CLI you may
-  also write `--save-output=true` or `--save-output=false`, but never
+  `-log-level`, `-parent-session`, `-flow`, `-feedback`) accept both a space and
+  `=`: `--flow bugfix.yaml` or `--flow=bugfix.yaml`; `-input "x"` or
+  `-input=x`; `-feedback "text"` or `-feedback="text"`.
+- **Boolean flags** (`-save-output`, `-check`, `-continue`, `-global`, `-force`)
+  take no separate value: write `--save-output` or `-save-output`. On the CLI
+  you may also write `--save-output=true` or `--save-output=false`, but never
   `--save-output true` (the word `true` would become a positional argument).
 - Because Go's `flag` package parses flags first, flags must come **before** the
-  optional flow file or `run-id` argument. Correct:
+  optional flow file or `run-id` argument for `run` and `validate`. Correct:
   `alurai run -input "..." flow.yaml` and `alurai resume <run-id>`; incorrect:
-  `alurai run flow.yaml -input "..."` or `alurai resume <run-id> -save-output`.
-  `-flow` cannot be combined with the positional `flow.yaml` argument; use one
-  or the other.
+  `alurai run flow.yaml -input "..."`. `resume` additionally normalizes one
+  optional `run-id` so it may appear before, between, or after flags (for example
+  `alurai resume <run-id> -continue -dir .` as well as
+  `alurai resume -dir . -continue <run-id>`). `-flow` cannot be combined with
+  the positional `flow.yaml` argument; use one or the other.
 - For `/run-flow` in OpenCode chat, only leading `--flow <path>`,
   `--flow=<path>`, `--resume`, `--resume=<run-id>`, and bare `--save-output` are
   recognized (single-dash aliases `-flow`, `-flow=`, `-resume`, `-resume=`,
@@ -68,13 +71,15 @@ See [Flow resolution](05-flow-resolution.md) for the full lookup rules and
 calls OpenCode/LLM and never creates files under `.alurai/runs/`. It validates
 the YAML, step rules, `prompt`/`prompt_file` exclusivity and referenced prompt
 files, any `output` contract, any `route` configuration (`when`, `goto`,
-`max_rounds`), any flow/step `on_failure` policy (`retry`, `max_attempts`,
-`delay`, `backoff`, `max_delay`, `action`, `goto`, `max_rounds`) in pre-passes,
-and dry-run renders every prompt (including `.Steps.<id>.JSON` references using
-deterministic sample values for required fields of prior steps and the zero
-`.Loop`/`.Failure` contexts). Invalid output/schema/route/on_failure
-configuration, `prompt`/`prompt_file` misuse, or template/file references fail
-with exit code `1` and a clear error on stderr.
+`max_rounds`), any `human_gate` mapping (only optional `question`), any
+flow/step `on_failure` policy (`retry`, `max_attempts`, `delay`, `backoff`,
+`max_delay`, `action`, `goto`, `max_rounds`) in pre-passes, and dry-run renders
+every prompt (including `.Steps.<id>.JSON` references using deterministic
+sample values for required fields of prior steps and the zero
+`.Loop`/`.Failure`/`.Human` contexts). Invalid
+output/schema/route/human_gate/on_failure configuration, `prompt`/`prompt_file`
+misuse, or template/file references fail with exit code `1` and a clear error
+on stderr.
 
 No CLI flags are added for `.File`, `prompt_file`, validated JSON output, or
 `on_failure`; `validate` has no `-dir` flag. It resolves and reads
@@ -135,13 +140,35 @@ and [Failure handling](02-writing-flows.md#failure-handling-on_failure) for
 syntax, validation, template rules, and privacy notes. Not supported:
 `type: shell`, `continue`/skip-on-failure, retry conditions/error-type
 expressions, jitter, per-step timeout overrides, conditions referencing other
-steps, OR conditions, human approval gates, and full JSON Schema.
+steps, OR conditions, and full JSON Schema.
+
+## Human verification gates
+
+Steps may declare an optional `human_gate` mapping (`question` optional, mapping
+empty uses a deterministic default) that pauses the run after the step succeeds
+(and its output JSON validates) with status `waiting_human` and exit code `0`,
+before route evaluation or the next step. Gate behavior, revision sessions,
+`.Human` template context, and limits are described in
+[Write flows](02-writing-flows.md#human-verification-gates-human_gate). No new
+`run`/`validate` flags are added; `resume` gains the human actions below.
+`run` and `resume -feedback` print the deterministic `waiting_human` report
+(safe gate metadata, reviewed output only; no prompt/`.File`/feedback/stderr/
+`exit_code`), and revision attempts use next-numbered `.attempt-N` artifacts
+without overwriting earlier attempts. Human revisions are unlimited (bounded
+only by human actions), while `route`/`on_failure` loops remain bounded. A
+failed/timed-out/invalid-JSON revision keeps the previous effective output and
+`waiting_human` without automatic `on_failure` retry/goto. In chat, the plugin
+adds an `alurai_respond` tool and hidden waiting instruction; see
+[Use Alurai in OpenCode chat](04-using-in-opencode.md#human-verification-gates-in-chat).
 
 `run` always saves core state/output under `.alurai/runs/<run-id>/`; with
 `-save-output` it also saves prompt/events/stderr/log artifacts. Reports,
-core state, and artifacts can contain raw model output (including validated
-JSON values and loop feedback); treat `.alurai/runs/` and the report as
-sensitive local data and exclude `.alurai/runs/` from git.
+core state, output files, and artifacts can contain raw model output (including
+validated JSON values, reviewed human-gate output, and feedback); treat
+`.alurai/runs/` and the report as sensitive local data and exclude
+`.alurai/runs/` from git. Feedback is limited to 1 MiB (1,048,576 bytes);
+oversized feedback is rejected as invalid usage (exit `2`) without changing
+state.
 
 ## `resume` flags
 
@@ -152,8 +179,10 @@ sensitive local data and exclude `.alurai/runs/` from git.
 | `-log-level` | `info` | `debug\|info\|warn\|error` for the operational log (written when full artifacts are enabled); other values exit `2` |
 | `-save-output` | `false` | OR-enable full artifacts (prompt, events, stderr, log) for attempts after resume. A run created with `-save-output` keeps it even if omitted; this flag never disables a stored `true` |
 | `-parent-session` | `""` | OpenCode parent session ID for native child sessions on new attempts; also filters automatic candidate selection to that parent session. The stored `parent_session_id` in `run.json` is not overwritten by resume. Without the flag, new attempts use the terminal harness |
-| `-check` | `false` | Run only candidate selection/pre-check and print safe JSON; no state/file changes, no lock, no report, no harness call. Exits `0` only when exactly one valid run is selected |
-| `[run-id]` | auto | Optional safe run ID (`[A-Za-z0-9][A-Za-z0-9._-]{0,127}`). With it, only that run in `-dir` is considered; without it, the 0/1/more-than-1 rule applies |
+| `-check` | `false` | Run only candidate selection/pre-check and print safe JSON; no state/file changes, no lock, no report, no harness call. Exits `0` only when exactly one valid run is selected; cannot be combined with `-continue`/`-feedback` (exit `2`) |
+| `-continue` | `false` | Approve a `waiting_human` run and continue from after the gate (evaluates pending route/next step without rerunning the gated step). Required exactly once on a `waiting_human` run unless `-feedback` is used; rejected (exit `2`) on any other run status |
+| `-feedback` `<text>` | `""` | Revision feedback for a `waiting_human` run: one verbatim argv argument, non-empty/non-whitespace, at most 1 MiB. Reruns the gated step as a new attempt and returns the new `waiting_human` report; rejected (exit `2`) if empty/oversized, combined with `-continue`, or used on a non-waiting run. Not echoed in logs/errors |
+| `[run-id]` | auto | Optional safe run ID (`[A-Za-z0-9][A-Za-z0-9._-]{0,127}`). With it, only that run in `-dir` is considered; without it, the 0/1/more-than-1 rule applies. May appear before or after flags on `resume` |
 
 `resume` does not accept `-flow`, `-input`, `-bin`, or `-harness`; unknown
 flags or more than one positional argument exit `2`. It invokes `opencode`
@@ -170,7 +199,9 @@ Candidate selection:
 - **Explicit run ID**: must exist in `-dir`, belong to this project, not have
   status `succeeded`, and not be locked by an active process. Invalid/unsafe,
   missing, succeeded, locked, or corrupt-state runs are rejected with exit `1`
-  without calling the harness or modifying state.
+  without calling the harness or modifying state. Resumable statuses include
+  `failed`, `interrupted`, `waiting_human`, and unfinished `running` runs with
+  valid state and no active lock.
 
 Resume uses the saved `flow.yaml` snapshot (validated offline against `-dir`),
 not the latest project flow file; `prompt_file` and `.File` references are read
@@ -179,12 +210,19 @@ interrupted steps run again as new attempts with the next attempt number and
 the same `run_id`. `route` and failure-jump counters are not reset (so
 `max_rounds` still applies and an exhausted limit fails safely); the retry
 budget is fresh for a step execution started after resume; restored `.Loop`,
-`.Failure`, `.Steps.<id>.Output`, and `.Steps.<id>.JSON` keep following prompts
-identical. Corrupt/missing state or output files (including output over 64 MiB
-or an invalid JSON contract) are rejected safely before the harness is called.
-A stale lock from a dead owner is cleared on Unix after taking the OS lock;
-non-Unix locks fail closed while present. A resumed run that completes exits
-`0`; post-resume failures follow the normal report/exit rules. There is no
+`.Failure`, `.Human`, `.Steps.<id>.Output`, and `.Steps.<id>.JSON` keep
+following prompts identical. Corrupt/missing state or output files (including
+output over 64 MiB, an invalid JSON contract, or a bad human-gate previous
+output reference) are rejected safely before the harness is called. A stale
+lock from a dead owner is cleared on Unix after taking the OS lock; non-Unix
+locks fail closed while present. A resumed run that completes exits `0`; a
+`waiting_human` report also exits `0`; post-resume failures follow the normal
+report/exit rules. `-parent-session` selects child-session mode for revisions
+(reuse stored child session, or fallback to a new child session with the
+re-rendered initial prompt + feedback); without it terminal mode always starts a
+new process with the re-rendered prompt + feedback. Human actions are validated
+before state mutation or harness calls (usage errors exit `2`). A waiting run
+has no timeout and releases its lock until resume re-acquires it. There is no
 `alurai runs list` or `alurai runs clean` command yet; delete old
 `.alurai/runs/<run-id>/` directories manually.
 
@@ -203,6 +241,6 @@ for when and how to run `install-command`.
 
 | Code | Meaning |
 |---|---|
-| `0` | Success (`validate` OK / `run` completed all steps, including a recovered retry or `on_failure` `goto` / `resume` completed or `-check` found exactly one valid run / command installed) |
+| `0` | Success (`validate` OK / `run` completed all steps including a recovered retry or `on_failure` `goto`, or stopped at a `human_gate` with `waiting_human` / `resume` completed or returned a `waiting_human` report, or `-check` found exactly one valid run / command installed) |
 | `1` | Validation failure, exhausted step failure, timeout, runtime/IO error, exhausted `route`/`on_failure` rounds, rejected/unresumable run (`resume`: no candidates, ambiguous multiple candidates listed, explicit run missing/succeeded/locked/corrupt), existing integration file without `-force` |
-| `2` | Invalid CLI usage (bad flag/argument, missing `-dir`, negative `-timeout`, invalid `-log-level`, etc.) |
+| `2` | Invalid CLI usage (bad flag/argument, missing `-dir`, negative `-timeout`, invalid `-log-level`, human action errors on `resume`: both/neither of `-continue`/`-feedback` on `waiting_human`, empty/whitespace/oversized feedback, human flags on non-waiting run, `-check` combined with human flags, etc.) |

@@ -20,6 +20,10 @@ func invalidFailureUse(reason string) error {
 	return fmt.Errorf("invalid use of .Failure: %s", reason)
 }
 
+func invalidHumanUse(reason string) error {
+	return fmt.Errorf("invalid use of .Human: %s", reason)
+}
+
 // validateJSONActions walks every parsed template tree and enforces a
 // fail-closed whitelist for .Steps/.JSON access:
 //
@@ -182,6 +186,9 @@ func (w *jsonActionWalker) checkField(ident []string) error {
 	if ident[0] == "Failure" {
 		return w.checkFailureParts(ident[1:])
 	}
+	if ident[0] == "Human" {
+		return w.checkHumanParts(ident[1:])
+	}
 	for _, part := range ident {
 		if part == "JSON" || part == "Steps" {
 			return invalidJSONUse("access through aliases or non-standard paths is not allowed")
@@ -192,8 +199,30 @@ func (w *jsonActionWalker) checkField(ident []string) error {
 		if part == "Failure" {
 			return invalidFailureUse("access through aliases or non-standard paths is not allowed")
 		}
+		if part == "Human" {
+			return invalidHumanUse("access through aliases or non-standard paths is not allowed")
+		}
 	}
 	return nil
+}
+
+// checkHumanParts enforces the fail-closed whitelist for .Human access:
+// .Human.Feedback, .Human.Round, and .Human.PreviousOutput are allowed.
+// Printing or aliasing the whole .Human object and deeper chains are rejected.
+func (w *jsonActionWalker) checkHumanParts(parts []string) error {
+	switch len(parts) {
+	case 0:
+		return invalidHumanUse("printing or aliasing the whole .Human object is not allowed")
+	case 1:
+		switch parts[0] {
+		case "Feedback", "Round", "PreviousOutput":
+			return nil
+		default:
+			return invalidHumanUse("only .Human.Feedback, .Human.Round, and .Human.PreviousOutput are supported")
+		}
+	default:
+		return invalidHumanUse("access through nested fields or aliases is not allowed")
+	}
 }
 
 // checkFailureParts enforces the fail-closed whitelist for .Failure access:
@@ -269,6 +298,60 @@ func failurePartsFromNode(n parse.Node) ([]string, bool) {
 		}
 	}
 	return nil, false
+}
+
+func humanPartsFromNode(n parse.Node) ([]string, bool) {
+	switch n := n.(type) {
+	case *parse.FieldNode:
+		if len(n.Ident) > 0 && n.Ident[0] == "Human" {
+			return n.Ident[1:], true
+		}
+	case *parse.VariableNode:
+		if len(n.Ident) >= 2 && n.Ident[0] == "$" && n.Ident[1] == "Human" {
+			return n.Ident[2:], true
+		}
+	}
+	return nil, false
+}
+
+func nodeMentionsHuman(n parse.Node) bool {
+	switch n := n.(type) {
+	case *parse.FieldNode:
+		for _, part := range n.Ident {
+			if part == "Human" {
+				return true
+			}
+		}
+	case *parse.VariableNode:
+		for _, part := range n.Ident[1:] {
+			if part == "Human" {
+				return true
+			}
+		}
+	case *parse.ChainNode:
+		for _, part := range n.Field {
+			if part == "Human" {
+				return true
+			}
+		}
+		return nodeMentionsHuman(n.Node)
+	case *parse.PipeNode:
+		if n == nil {
+			return false
+		}
+		for _, cmd := range n.Cmds {
+			if nodeMentionsHuman(cmd) {
+				return true
+			}
+		}
+	case *parse.CommandNode:
+		for _, arg := range n.Args {
+			if nodeMentionsHuman(arg) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func nodeMentionsFailure(n parse.Node) bool {
@@ -499,6 +582,9 @@ func (w *jsonActionWalker) walk(n parse.Node) error {
 			if n.Ident[1] == "Failure" {
 				return w.checkFailureParts(n.Ident[2:])
 			}
+			if n.Ident[1] == "Human" {
+				return w.checkHumanParts(n.Ident[2:])
+			}
 			for _, part := range n.Ident[1:] {
 				if part == "Steps" || part == "JSON" {
 					return invalidJSONUse("access through variables or aliases is not allowed")
@@ -508,6 +594,9 @@ func (w *jsonActionWalker) walk(n parse.Node) error {
 				}
 				if part == "Failure" {
 					return invalidFailureUse("access through variables or aliases is not allowed")
+				}
+				if part == "Human" {
+					return invalidHumanUse("access through variables or aliases is not allowed")
 				}
 			}
 			return nil
@@ -522,6 +611,9 @@ func (w *jsonActionWalker) walk(n parse.Node) error {
 			if part == "Failure" {
 				return invalidFailureUse("access through variables or aliases is not allowed")
 			}
+			if part == "Human" {
+				return invalidHumanUse("access through variables or aliases is not allowed")
+			}
 		}
 		return nil
 	case *parse.ChainNode:
@@ -535,12 +627,18 @@ func (w *jsonActionWalker) walk(n parse.Node) error {
 			if part == "Failure" {
 				return invalidFailureUse("access through chained expressions is not allowed")
 			}
+			if part == "Human" {
+				return invalidHumanUse("access through chained expressions is not allowed")
+			}
 		}
 		if nodeMentionsLoop(n.Node) {
 			return invalidLoopUse("access through chained expressions is not allowed")
 		}
 		if nodeMentionsFailure(n.Node) {
 			return invalidFailureUse("access through chained expressions is not allowed")
+		}
+		if nodeMentionsHuman(n.Node) {
+			return invalidHumanUse("access through chained expressions is not allowed")
 		}
 		return w.walk(n.Node)
 	default:
@@ -615,6 +713,9 @@ func (w *jsonActionWalker) walkIndexCommand(c *parse.CommandNode) error {
 				return invalidFailureUse("index is not supported for .Failure fields; use dot access such as .Failure.Step")
 			}
 			return invalidFailureUse("printing or aliasing the whole .Failure object is not allowed")
+		}
+		if _, ok := humanPartsFromNode(c.Args[1]); ok {
+			return invalidHumanUse("index is not supported for .Human fields; use dot access such as .Human.Feedback")
 		}
 		if parts, ok := stepsPartsFromNode(c.Args[1]); ok {
 			// index .Steps.<id>.JSON "<literal field>"

@@ -108,6 +108,28 @@ func (j *flowJSON) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
+type humanGateDTO struct {
+	StepID    string `json:"step_id"`
+	Question  string `json:"question"`
+	Round     int    `json:"round"`
+	SessionID string `json:"session_id"`
+}
+
+type previousOutputRefDTO struct {
+	StepID  string `json:"step_id"`
+	Attempt int    `json:"attempt"`
+	File    string `json:"file"`
+	SHA256  string `json:"sha256"`
+	Size    int64  `json:"size"`
+}
+
+type humanDTO struct {
+	Feedback          string                `json:"feedback"`
+	Round             int                   `json:"round"`
+	PreviousOutput    string                `json:"previous_output,omitempty"`
+	PreviousOutputRef *previousOutputRefDTO `json:"previous_output_ref,omitempty"`
+}
+
 type resumeDTO struct {
 	Version          int                     `json:"version"`
 	Next             nextActionDTO           `json:"next"`
@@ -115,6 +137,8 @@ type resumeDTO struct {
 	LastOutputStepID string                  `json:"last_output_step_id"`
 	Loop             loopDTO                 `json:"loop"`
 	Failure          failureDTO              `json:"failure"`
+	HumanGate        *humanGateDTO           `json:"human_gate"`
+	Human            humanDTO                `json:"human"`
 	RouteCounters    map[string][]int        `json:"route_counters"`
 	FailureCounters  map[string]int          `json:"failure_counters"`
 	Attempts         map[string]int          `json:"attempts"`
@@ -155,9 +179,30 @@ func resumeToDTO(state engine.ResumeState) resumeDTO {
 		LastOutputStepID: state.LastOutputStep,
 		Loop:             loopDTO{From: state.Loop.From, Round: state.Loop.Round, Outcome: flowJSON(state.Loop.Outcome)},
 		Failure:          failureDTO{Step: state.Failure.Step, Round: state.Failure.Round, Error: state.Failure.Error},
+		Human:            humanDTO{Feedback: state.Human.Feedback, Round: state.Human.Round},
 		RouteCounters:    map[string][]int{},
 		FailureCounters:  map[string]int{},
 		Attempts:         map[string]int{},
+	}
+	if state.HumanPreviousOutput != nil {
+		prev := state.HumanPreviousOutput
+		dto.Human.PreviousOutputRef = &previousOutputRefDTO{
+			StepID:  prev.StepID,
+			Attempt: prev.Attempt,
+			File:    prev.File,
+			SHA256:  prev.SHA256,
+			Size:    prev.Size,
+		}
+	} else {
+		dto.Human.PreviousOutput = state.Human.PreviousOutput
+	}
+	if state.HumanGate != nil {
+		dto.HumanGate = &humanGateDTO{
+			StepID:    state.HumanGate.StepID,
+			Question:  state.HumanGate.Question,
+			Round:     state.HumanGate.Round,
+			SessionID: state.HumanGate.SessionID,
+		}
 	}
 	if state.StepOutputs != nil {
 		for k, ref := range state.StepOutputs {
@@ -196,9 +241,28 @@ func resumeFromDTO(dto resumeDTO) (engine.ResumeState, error) {
 		LastOutputStep:  dto.LastOutputStepID,
 		Loop:            flow.LoopContext{From: dto.Loop.From, Round: dto.Loop.Round, Outcome: flow.JSONObject(dto.Loop.Outcome)},
 		Failure:         flow.FailureContext{Step: dto.Failure.Step, Round: dto.Failure.Round, Error: dto.Failure.Error},
+		Human:           flow.HumanContext{Feedback: dto.Human.Feedback, Round: dto.Human.Round, PreviousOutput: dto.Human.PreviousOutput},
 		RouteCounters:   map[string][]int{},
 		FailureCounters: map[string]int{},
 		Attempts:        map[string]int{},
+	}
+	if dto.Human.PreviousOutputRef != nil {
+		prev := dto.Human.PreviousOutputRef
+		state.HumanPreviousOutput = &engine.PreviousOutputRef{
+			StepID:  prev.StepID,
+			Attempt: prev.Attempt,
+			File:    prev.File,
+			SHA256:  prev.SHA256,
+			Size:    prev.Size,
+		}
+	}
+	if dto.HumanGate != nil {
+		state.HumanGate = &engine.HumanGateState{
+			StepID:    dto.HumanGate.StepID,
+			Question:  dto.HumanGate.Question,
+			Round:     dto.HumanGate.Round,
+			SessionID: dto.HumanGate.SessionID,
+		}
 	}
 	if state.Loop.Outcome == nil {
 		state.Loop.Outcome = flow.JSONObject{}

@@ -137,6 +137,7 @@ func (r *Runner) Run(ctx context.Context, f *flow.Flow, opts RunOptions) (RunRes
 		stepIndexByID: buildStepIndex(f),
 		lastOutput:    "",
 		startedAt:     runStarted,
+		parentSession: opts.ParentSessionID,
 		result: RunResult{
 			RunID:      runID,
 			FlowName:   f.Name,
@@ -161,6 +162,9 @@ type activeRun struct {
 	stepIndexByID map[string]int
 	lastOutput    string
 	startedAt     time.Time
+	parentSession string
+	humanAction   HumanAction
+	feedback      string
 	result        RunResult
 }
 
@@ -237,6 +241,46 @@ func (a *activeRun) execute(ctx context.Context) (RunResult, error) {
 			}
 			a.runLog.Error("step failed", slog.String("error", ErrorForLog(limitErr)))
 			return a.finishFailed(next.StepID, limitErr)
+		case "human_gate":
+			if a.humanAction == HumanActionFeedback {
+				return a.executeFeedbackRevision(ctx)
+			}
+			if a.humanAction != HumanActionContinue {
+				return a.finishFailed("", fmt.Errorf("%w: human gate requires a continue or feedback action", ErrInvalidHumanAction))
+			}
+			if a.state.HumanGate == nil {
+				return a.finishFailed("", errors.New("invalid resume state: human gate state is missing"))
+			}
+			gate := a.state.HumanGate
+			idx, ok := a.stepIndexByID[gate.StepID]
+			if !ok {
+				return a.finishFailed("", fmt.Errorf("invalid resume state: unknown gate step %q", gate.StepID))
+			}
+			so, ok := a.outputs[gate.StepID]
+			if !ok {
+				return a.finishFailed("", fmt.Errorf("invalid resume state: missing output for gate step %q", gate.StepID))
+			}
+			a.humanAction = ""
+			a.state.HumanGate = nil
+			step := a.f.Steps[idx]
+			gateLog := a.runLog.With(
+				slog.String("step_id", step.ID),
+				slog.Int("gate_round", gate.Round),
+			)
+			transition := a.transitionAfterSuccess(idx, step, so.JSON, gateLog)
+			if transition.limitErr != nil {
+				routeErr := &stepError{index: idx + 1, id: step.ID, err: transition.limitErr}
+				if transition.routeLog != nil {
+					transition.routeLog.Error("route limit exceeded", slog.String("error", ErrorForLog(routeErr)))
+				}
+				return a.finishFailed(step.ID, routeErr)
+			}
+			if transition.matched && transition.routeLog != nil {
+				transition.routeLog.Info("route selected", slog.Int("round", a.state.Loop.Round))
+			}
+			gateLog.Info("gate continue")
+			a.lastOutput = so.Output
+			continue
 		case "step":
 		default:
 			return a.finishFailed("", fmt.Errorf("invalid resume state: unknown next action %q", next.Kind))
@@ -284,6 +328,7 @@ func (a *activeRun) execute(ctx context.Context) (RunResult, error) {
 				Steps:   a.outputs,
 				Loop:    loopAtStart,
 				Failure: failureAtStart,
+				Human:   a.state.Human,
 				Harness: a.r.harness,
 			}
 
@@ -368,47 +413,25 @@ func (a *activeRun) execute(ctx context.Context) (RunResult, error) {
 				}
 				a.state.StepOutputs[step.ID] = ref
 
-				routes := step.Routes()
 				matchedRoute := -1
-				for ri := range routes {
-					if routes[ri].Matches(validatedJSON) {
-						matchedRoute = ri
-						break
-					}
-				}
 				var transitionErr error
 				var routeLog *slog.Logger
-				if matchedRoute >= 0 {
-					route := routes[matchedRoute]
-					counters := a.state.RouteCounters[step.ID]
-					if len(counters) != len(routes) {
-						counters = make([]int, len(routes))
+				gate, hasGate := step.HumanGate()
+				if hasGate {
+					a.state.Next = NextAction{Kind: "human_gate", StepID: step.ID}
+					a.state.HumanGate = &HumanGateState{
+						StepID:    step.ID,
+						Question:  gate.Question,
+						Round:     a.state.Human.Round,
+						SessionID: a.gateSessionID(res.SessionID),
 					}
-					count := counters[matchedRoute]
-					routeLog = stepLog.With(
-						slog.Int("route_index", matchedRoute+1),
-						slog.String("target", route.Goto()),
-						slog.Int("max_rounds", route.MaxRounds()),
-					)
-					if count >= route.MaxRounds() {
-						routeLog = routeLog.With(slog.Int("round", count))
-						a.state.Next = NextAction{Kind: "route_limit", StepID: step.ID, GotoID: route.Goto(), MaxRounds: route.MaxRounds()}
-						transitionErr = fmt.Errorf("route to %q exceeded max_rounds (%d)", route.Goto(), route.MaxRounds())
-					} else {
-						count++
-						counters[matchedRoute] = count
-						a.state.RouteCounters[step.ID] = counters
-						a.state.Loop = flow.LoopContext{
-							From:    step.ID,
-							Round:   count,
-							Outcome: cloneJSONObject(validatedJSON),
-						}
-						a.state.Next = NextAction{Kind: "step", StepID: route.Goto()}
-					}
-				} else if i+1 < len(a.f.Steps) {
-					a.state.Next = NextAction{Kind: "step", StepID: a.f.Steps[i+1].ID}
 				} else {
-					a.state.Next = NextAction{Kind: "complete"}
+					transition := a.transitionAfterSuccess(i, step, validatedJSON, stepLog)
+					if transition.matched {
+						matchedRoute = transition.routeIndex
+					}
+					routeLog = transition.routeLog
+					transitionErr = transition.limitErr
 				}
 
 				recErr := a.r.store.RecordStep(a.runID, rec, art, a.state)
@@ -453,6 +476,13 @@ func (a *activeRun) execute(ctx context.Context) (RunResult, error) {
 					routeLog.Info("route selected", slog.Int("round", a.state.Loop.Round))
 				}
 				a.lastOutput = res.Output
+				if hasGate {
+					stepLog.Info("gate waiting",
+						slog.String("gate_step", step.ID),
+						slog.Int("gate_round", a.state.HumanGate.Round),
+					)
+					return a.finishWaitingHuman()
+				}
 				break
 			}
 

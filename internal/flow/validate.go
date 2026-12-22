@@ -32,6 +32,7 @@ func Validate(f *Flow, projectRoot string) error {
 		f.Steps[i].schema = nil
 		f.Steps[i].routes = nil
 		f.Steps[i].failure = nil
+		f.Steps[i].humanGate = nil
 	}
 	applyDefaults(f)
 
@@ -50,6 +51,7 @@ func Validate(f *Flow, projectRoot string) error {
 
 	seen := make(map[string]bool, len(f.Steps))
 	schemas := make([]*outputjson.Schema, len(f.Steps))
+	humanGates := make([]*HumanGate, len(f.Steps))
 	stepIndexes := make(map[string]int, len(f.Steps))
 
 	// First pass: validate step metadata and output configuration for every
@@ -72,6 +74,13 @@ func Validate(f *Flow, projectRoot string) error {
 
 		if s.Type != "agent" {
 			return fmt.Errorf("step #%d %q: %w: %q (only \"agent\" is supported)", idx, s.ID, ErrUnsupportedStepType, s.Type)
+		}
+		if s.humanGateNode != nil {
+			gate, err := validateHumanGateNode(s.humanGateNode, s.ID)
+			if err != nil {
+				return stepErrorf(idx, s.ID, "%v", err)
+			}
+			humanGates[i] = gate
 		}
 		if err := validateStepPromptSource(s, idx); err != nil {
 			return err
@@ -168,6 +177,7 @@ func Validate(f *Flow, projectRoot string) error {
 		f.Steps[i].schema = schemas[i]
 		f.Steps[i].routes = routes[i]
 		f.Steps[i].failure = stepFailures[i]
+		f.Steps[i].humanGate = humanGates[i]
 	}
 	return nil
 }

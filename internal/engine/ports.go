@@ -33,6 +33,26 @@ type Harness interface {
 	Run(ctx context.Context, req AgentRequest) (AgentResult, error)
 }
 
+// SessionContinueRequest asks a harness that supports reusable sessions to send
+// a follow-up prompt to an existing child session and return only the outcome
+// of the new turn.
+type SessionContinueRequest struct {
+	Dir       string
+	SessionID string
+	Prompt    string
+	Agent     string
+	Model     string
+	Title     string
+}
+
+// SessionContinuer is an optional Harness capability used for human gate
+// revisions in child-session mode. Harnesses that cannot reuse a session (for
+// example the terminal CLI harness) do not implement it; the engine then
+// always falls back to a fresh Run.
+type SessionContinuer interface {
+	Continue(ctx context.Context, req SessionContinueRequest) (AgentResult, error)
+}
+
 // RunStore is the port for storing run state, locks, and artifacts.
 type RunStore interface {
 	CreateRun(meta RunMeta, state ResumeState) (string, error)

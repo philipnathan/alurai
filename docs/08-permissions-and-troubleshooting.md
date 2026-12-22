@@ -185,9 +185,10 @@ to an earlier step when validated fields match (`when`), bounded by
   permissions and run files `0600`.
 - Not included: `type: shell`, `continue`/skip-on-failure, retry
   conditions/error-type expressions, backoff jitter, per-step timeout
-  overrides, conditions referencing other steps, OR conditions, human approval
-  gates, full JSON Schema, nested objects/arrays, coercion, and automatic
-  extraction.
+  overrides, conditions referencing other steps, OR conditions, full JSON
+  Schema, nested objects/arrays, coercion, and automatic extraction. Human
+  review is provided separately by per-step `human_gate` (below), not by
+  `route`.
 
 ## Failure handling (`on_failure`) safety notes
 
@@ -217,6 +218,73 @@ to an earlier step when validated fields match (`when`), bounded by
   Validate dry-runs with the zero failure context, so guard recovery blocks
   with `{{ if .Failure.Step }}`.
 
+## Human verification gates (`human_gate`) safety notes
+
+- `human_gate` is a strict per-step mapping with only optional `question`
+  (`agent` steps only); invalid shapes, unknown fields (including
+  `max_revisions`), duplicate keys, and empty/whitespace questions are rejected
+  offline with path + YAML line/column before prompts or `prompt_file`/`.File`
+  files are read. `human_gate: {}` uses a deterministic default question.
+- A gated step pauses in `waiting_human` only after it succeeds and any
+  validated JSON output passes, before route/next-step evaluation. Failed,
+  timed-out, empty, or invalid-JSON attempts use `on_failure` and never create a
+  gate. `waiting_human` is not a failure (exit `0`), has no timeout while waiting
+  for a human, releases the per-run lock, and cannot be resumed until it is
+  re-acquired.
+- `continue` joins after the gate with the existing effective output and
+  evaluates pending routes; revisiting the gated step applies the gate again
+  and still respects `max_rounds`. `feedback` runs exactly one revision attempt
+  and returns `waiting_human`; there is no `max_revisions` and human revisions
+  are intentionally unbounded, while automatic `route`/`on_failure` loops stay
+  bounded. A failed/timed-out/empty/invalid-JSON revision keeps the previous
+  effective output and `waiting_human`, records the failed attempt, and does not
+  trigger automatic `on_failure` retry/goto. Feedback is accepted verbatim as a
+  single argv argument (no shell), limited to 1 MiB (1,048,576 bytes), and
+  rejected with exit `2` when empty/whitespace/oversized or combined/omitted
+  incorrectly; validation happens before state mutation or harness calls.
+- Revision prompts are untrusted model input: the feedback text (and rendered
+  `.Human` values) can contain prompt injection or control characters. Control
+  plane decisions stay deterministic in Go, output JSON validation stays strict,
+  but the model can still be influenced; keep OpenCode tool permissions tight.
+- Child-session reuse in `/run-flow` reuses the stored child session with a
+  short feedback prompt and reads only the new assistant turn (message baseline
+  before prompting; only new tool errors counted). Missing/deleted sessions
+  (404/410/not found/gone) fall back once to a new child session under the same
+  parent with the re-rendered initial prompt plus a human-input block; transient
+  errors/timeouts are ordinary revision failures. Terminal mode (`-parent-session`
+  omitted) never reuses a child session and always starts a new process with the
+  re-rendered prompt plus feedback. The new session id is stored for later
+  revisions.
+- `.Human` template access is fail-closed: only `.Human.Feedback`,
+  `.Human.Round`, and `.Human.PreviousOutput` are allowed; whole-object
+  printing/aliasing/indexing/iteration, unknown fields, chains, and `with`/
+  `range` over `.Human` fail validation/render. `.Human` is zero during
+  `validate` and initial runs, fills on revision, and persists to following
+  steps until the next revision. The default fallback/terminal revision already
+  appends the feedback block; do not echo `.Human.Feedback` again in the gated
+  step template or the feedback appears twice. Guard conditional blocks so
+  dry-run validation passes with the zero value.
+- Privacy: the reviewed step output and gate question are shown in the report
+  and chat by design; they are not sanitized semantic content. Prompts, `.File`
+  content, feedback, stderr, and raw errors are not logged or shown in safe
+  metadata/candidate lists. Feedback, reviewed output, previous-output
+  references, and prompts stored under `.alurai/runs/` (state and artifacts,
+  `0700`/`0600`) are sensitive local data: there is no encryption at rest and no
+  automatic cleanup; treat the run directory accordingly and delete old runs
+  yourself. `run.json` is bounded to 16 MiB and `previous_output` is kept as a
+  verified reference (`previous_output_ref`) rather than duplicated inline;
+  oversized/corrupt references fail resume closed. Feedback larger than 1 MiB is
+  rejected before state changes.
+- In chat, reply handling is best-effort model classification guided by a
+  hidden instruction; the `alurai_respond` tool enforces session/project
+  binding, action, and verbatim feedback, refuses ambiguity (>1 `waiting_human`
+  candidate) with a safe list, and never spawns a mutating resume for an
+  invalid/foreign run. A verified OpenCode `chat.message` hook is not available
+  for this integration; explicit CLI/`alurai_respond` and `/run-flow --resume`
+  (which continues a waiting run) remain deterministic paths. Waiting plugin
+  state is in memory with a 10-minute TTL; after restart/TTL the hidden context
+  instruction may not be injected.
+
 ## Resume safety, state, and limits
 
 - Resume uses only what is stored under `.alurai/runs/<run-id>/`: the
@@ -230,29 +298,39 @@ to an earlier step when validated fields match (`when`), bounded by
   harness call or state rewrite: missing/corrupt `run.json`, missing/invalid
   `flow.yaml`, missing/modified/oversized output files (the schema is
   re-validated when the step has an `output` contract), wrong attempt
-  references, or an exhausted/invalid counter state. `run.json` is bounded to
-  16 MiB, `flow.yaml` to 1 MiB, each stored output read to 64 MiB, and `lock`
-  to 64 bytes.
+  references, bad human-gate state/question/session token or previous-output
+  reference, or an exhausted/invalid counter state. `run.json` is bounded to
+  16 MiB, `flow.yaml` to 1 MiB, each stored output read to 64 MiB, feedback to
+  1 MiB, and `lock` to 64 bytes. A `waiting_human` run must have a matching
+  `human_gate` cursor and recorded effective output; resume requires exactly one
+  of `-continue`/`-feedback` (usage errors exit `2`, no state mutation/harness).
 - A per-run `lock` (owner PID plus advisory lock on Unix) prevents resuming a
-  run that another active process owns. A stale lock left by a dead PID is
+  run that another active process owns; a `waiting_human` run releases it while
+  waiting and resume re-acquires it. A stale lock left by a dead PID is
   cleared on Unix after taking the OS lock. On non-Unix systems the fallback
   fails closed while any lock file exists and does not automatically clear
   stale locks. Malformed or symlinked lock/state files fail closed; state is
   written atomically (output files before the `run.json` that references
-  them). A `succeeded` run cannot be resumed.
+  them). A `succeeded` run cannot be resumed; `waiting_human` is resumable and
+  candidate selection is scoped to project/session as usual.
 - Core state under `.alurai/runs/` is always sensitive: `run.json` contains
-  `input`, step errors, and resume state (including validated JSON values of
-  successful steps with an `output` contract), and output files contain raw
-  model answers. Add `.alurai/runs/` to `.gitignore`, do not share it, and
-  remember there is no encryption at rest or automatic cleanup. Owner-only
-  `0700` directories and `0600` files limit other local users, not local
-  processes or backups. `alurai runs list`/`clean`/retention features are not
-  included yet.
+  `input`, step errors, resume state (including validated JSON values of
+  successful steps with an `output` contract), and for human gates the feedback,
+  gate question, revision round, and previous-output reference; output files
+  contain raw model answers. With `-save-output`, prompt artifacts include
+  feedback and `.Human` values. Add `.alurai/runs/` to `.gitignore`, do not
+  share it, and remember there is no encryption at rest or automatic cleanup.
+  Owner-only `0700` directories and `0600` files limit other local users, not
+  local processes or backups. `alurai runs list`/`clean`/retention features are
+  not included yet.
 - The run lock is per run, not per project: two runs in the same project that
   modify the same files are not coordinated and remain unsupported. Cancellation
-  stops the active attempt and never retries or jumps.
-- Resume is invokable only via `alurai resume` or `/run-flow --resume` /
-  `/run-flow --resume=<run-id>`. A plain chat message such as `lanjutkan` is
+  stops the active attempt and never retries or jumps; cancellation during a
+  revision keeps the previous output and `waiting_human` and releases the lock.
+- Resume of stopped/interrupted/failed/waiting runs is invoked via `alurai
+  resume` or `/run-flow --resume` / `/run-flow --resume=<run-id>`; a waiting run
+  is continued automatically in chat. Outside an active `waiting_human` reply
+  handled through `alurai_respond`, a plain chat message such as `lanjutkan` is
   not treated as a resume command.
 
 ## Troubleshooting
@@ -292,7 +370,16 @@ If `/run-flow` reports that `alurai` or the `alurai_run` tool is missing:
 | `/run-flow --resume` says `--resume cannot be combined with input` / `--flow` | `/run-flow --resume` takes no input and no `--flow`; use `/run-flow --resume` or `/run-flow --resume=<run-id>` alone (optionally with `--save-output`) |
 | `/run-flow --resume` rejects a run as not belonging to this session / no console | Explicit `--resume=<run-id>` only resumes a run whose `parent_session_id` is this chat session and project; start or resume the run from that chat, or use terminal `alurai resume -dir <project> <run-id>` |
 | `/run-flow --resume=` fails | `--resume=` requires a non-empty safe run ID; use `/run-flow --resume=<run-id>` or bare `/run-flow --resume` for the single matching run |
-| Plain chat message `lanjutkan`/`resume` does not continue a run | Plain chat messages are not intercepted; use `/run-flow --resume` or `/run-flow --resume=<run-id>` |
+| Plain chat message `lanjutkan`/`resume` does not continue an unfinished run | Plain chat messages are not intercepted for general resume; use `/run-flow --resume` or `/run-flow --resume=<run-id>`. While a run is actively `waiting_human`, a reply like `lanjutkan` is handled by the parent agent + `alurai_respond` via hidden instruction (see below) |
+| Waiting run does not react to my chat reply | The plugin may have restarted or the in-memory waiting state expired (10-minute TTL), or the model did not follow the hidden instruction. Use explicit `alurai_respond` with action `continue`/`revise` (and `run_id` if ambiguous), or terminal `alurai resume <run-id> -continue|-feedback`; `/run-flow --resume=<run-id>` continues a waiting run |
+| `alurai_respond` reports multiple waiting candidates / asks for `run_id` | More than one `waiting_human` run belongs to this chat session/project; Alurai never guesses. Pick a listed `run-id` and call `alurai_respond` with `run_id`, use terminal `alurai resume <run-id> -continue|-feedback`, or `/run-flow --resume=<run-id>` to continue |
+| `alurai_respond` rejects `feedback` or `action` | `action` must be `continue` or `revise`; `revise` requires non-empty verbatim `feedback`. Invalid input is rejected without spawning `alurai`; pass `continue` for approval or the user's change request as `feedback` |
+| `alurai resume` says `waiting for human` / `-continue and -feedback cannot be combined` / `only valid for runs with status waiting_human` | A `waiting_human` run requires exactly one of `-continue` or `-feedback <text>` (both/neither exits `2`); human flags are invalid (exit `2`) on non-waiting runs. No state changes or harness calls happen on these errors |
+| `-feedback must not be empty or whitespace-only` / `feedback exceeds ... bytes` | Feedback must be non-empty (multiline/Unicode allowed, passed verbatim) and at most 1 MiB (1,048,576 bytes); invalid/oversized feedback exits `2` without mutating state or echoing the feedback |
+| Revision failed but run is still `waiting_human` with old output | Expected: failed/timed-out/empty/invalid-JSON revisions record a failed attempt, keep the previous effective output and gate, and never trigger automatic `on_failure` retry/goto. Inspect the log/attempt artifacts (with `-save-output`), then send feedback again or `-continue` |
+| Chat revision created a new subagent instead of reusing the old one | The original child session was gone/deleted (404/410/not found) or fallback was used; Alurai creates a new child session under the same parent with the re-rendered initial prompt + feedback and stores the new session id. Terminal mode always starts a new process |
+| `invalid use of .Human: ...` | Only `.Human.Feedback`, `.Human.Round`, and `.Human.PreviousOutput` are allowed. Do not print/alias/index the whole `.Human` object or use unknown fields/chains; guard blocks with `{{ if .Human.Round }}` because dry-run uses zero values |
+| Feedback appears twice in a revision prompt | The default fallback/terminal revision already appends the feedback block. Do not render `.Human.Feedback` again in the gated step's own template; use `.Human` for conditions or for following steps |
 | `/run-flow --flow` fails with `--flow requires a non-empty path` | The chat command requires a value (`--flow <path>` or `--flow=<path>`); the error is reported before any model turn or run. Paths with spaces in chat are not supported reliably; use the terminal |
 | `--flow` fails on an older `alurai` binary (`flag provided but not defined: -flow`) | Upgrade the `alurai` binary before installing the new plugin, then run `alurai install-command -force` and reload OpenCode |
 | Chat still shows raw report fields or `exit_code: 0` | The installed plugin is older/mismatched. Upgrade both, run `alurai install-command -force` (or `-global -force`) so the embedded plugin matches, and reload OpenCode (`opencode reload` / `/reload`) |
@@ -363,7 +450,7 @@ If `/run-flow` reports that `alurai` or the `alurai_run` tool is missing:
 | `error: run "..." is locked by process N` / `locked by an active process` | Another `alurai` process owns that run. Wait for it to finish or stop it; a stale lock from a dead PID is cleared automatically on Unix. On non-Unix, remove the stale `lock` only after confirming no owner process is running |
 | `error: invalid run id syntax` / `run "..." not found in this project` | The positional `run-id` must match `[A-Za-z0-9][A-Za-z0-9._-]{0,127}` and exist under the `-dir` project's `.alurai/runs/`. An empty `""` argument is rejected, never treated as auto-select |
 | `error: run "..." has invalid or unsupported resume state` / `cannot restore output for step ...` | `run.json`, `flow.yaml` snapshot, or a stored step output is missing, modified, invalid for its JSON schema, or over the size limits (16 MiB `run.json`, 1 MiB snapshot, 64 MiB output). Resume refuses to guess or overwrite state; recreate the run or restore the files from backup if you have them |
-| `alurai resume` rejects `-flow`/`-input`/`-bin`/`-harness` or unknown flags | `resume` takes only `-dir`, `-timeout`, `-log-level`, `-save-output`, `-parent-session`, `-check`, and optional `[run-id]`; it reads flow/input from state and uses `opencode` from `PATH`. Invalid usage exits `2` |
+| `alurai resume` rejects `-flow`/`-input`/`-bin`/`-harness` or unknown flags | `resume` takes only `-dir`, `-timeout`, `-log-level`, `-save-output`, `-parent-session`, `-check`, `-continue`, `-feedback`, and optional `[run-id]`; it reads flow/input from state and uses `opencode` from `PATH`. Invalid usage exits `2` |
 | `resume` fails after changing the flow YAML file | Resume deliberately uses the saved `flow.yaml` snapshot, not the edited project flow. `prompt_file`/`.File` files are re-read per new attempt; if those changed, fix/restore them or start a new run |
 | `prompt_file`/`.File` error on resume | New attempts re-load those files with the same limits (regular readable file ≤ 1 MiB); fix the file/path. Prompt errors are not retried |
 | Unexpected output/step behavior | Rerun with `-save-output -log-level debug`, then inspect `NN_<id>.prompt.txt`, `NN_<id>.output.txt`, `NN_<id>.events.ndjson` (and `.attempt-N.*` for repeated attempts), and logs. Raw output/values appear only in raw artifacts (when saved) and successful reports, never in `run.json` errors or the operational log |

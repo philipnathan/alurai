@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 
@@ -41,7 +42,7 @@ func cmdResume(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("resume", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	fs.Usage = func() {
-		_, _ = fmt.Fprintln(stderr, "Usage: alurai resume [-dir string] [-timeout duration] [-log-level string] [-save-output] [-parent-session string] [-check] [run-id]")
+		_, _ = fmt.Fprintln(stderr, "Usage: alurai resume [-dir string] [-timeout duration] [-log-level string] [-save-output] [-parent-session string] [-check] [-continue | -feedback string] [run-id]")
 		_, _ = fmt.Fprintln(stderr, "  Continues an unfinished run from its saved state using the flow.yaml snapshot stored in the run directory.")
 		_, _ = fmt.Fprintln(stderr, "  Without run-id: 0 resumable runs is an error, 1 is selected automatically, and more than 1 prints safe candidates and requires a run-id.")
 	}
@@ -53,6 +54,8 @@ func cmdResume(args []string, stdout, stderr io.Writer) int {
 		saveOutput    bool
 		parentSession string
 		check         bool
+		continueFlag  bool
+		feedback      string
 	)
 	fs.StringVar(&dir, "dir", ".", "project root; must be a directory")
 	fs.DurationVar(&timeout, "timeout", 0, "per-step timeout override for attempts after resume")
@@ -60,8 +63,10 @@ func cmdResume(args []string, stdout, stderr io.Writer) int {
 	fs.BoolVar(&saveOutput, "save-output", false, "also save full artifacts for attempts after resume")
 	fs.StringVar(&parentSession, "parent-session", "", "OpenCode parent session ID for native child sessions on new attempts")
 	fs.BoolVar(&check, "check", false, "run candidate pre-check only and print safe JSON")
+	fs.BoolVar(&continueFlag, "continue", false, "approve a waiting_human run and continue the flow")
+	fs.StringVar(&feedback, "feedback", "", "revision feedback for a waiting_human run")
 
-	if err := fs.Parse(args); err != nil {
+	if err := fs.Parse(normalizeResumeArgs(args)); err != nil {
 		return 2
 	}
 	rest := fs.Args()
@@ -77,11 +82,31 @@ func cmdResume(args []string, stdout, stderr io.Writer) int {
 	}
 
 	timeoutSet := false
+	continueSet := false
+	feedbackSet := false
 	fs.Visit(func(f *flag.Flag) {
-		if f.Name == "timeout" {
+		switch f.Name {
+		case "timeout":
 			timeoutSet = true
+		case "continue":
+			continueSet = true
+		case "feedback":
+			feedbackSet = true
 		}
 	})
+	humanFlagGiven := continueSet || feedbackSet
+	if continueFlag && feedbackSet {
+		_, _ = fmt.Fprintln(stderr, "error: -continue and -feedback cannot be combined")
+		return 2
+	}
+	if feedbackSet && strings.TrimSpace(feedback) == "" {
+		_, _ = fmt.Fprintln(stderr, "error: -feedback must not be empty or whitespace-only")
+		return 2
+	}
+	if check && humanFlagGiven {
+		_, _ = fmt.Fprintln(stderr, "error: -check cannot be combined with -continue or -feedback")
+		return 2
+	}
 	if timeout < 0 {
 		_, _ = fmt.Fprintf(stderr, "error: -timeout must not be negative (got %s)\n", timeout)
 		return 2
@@ -106,6 +131,12 @@ func cmdResume(args []string, stdout, stderr io.Writer) int {
 	}
 
 	store := filerun.New(dir)
+	if runID != nil && humanFlagGiven {
+		if explicit, loadErr := store.LoadRun(*runID); loadErr == nil && !waitingHumanSnapshot(explicit) {
+			_, _ = fmt.Fprintf(stderr, "error: -continue and -feedback are only valid for runs with status waiting_human (run %q)\n", *runID)
+			return 2
+		}
+	}
 	selection, selErr := engine.SelectResumable(store, dir, runID, parentSession)
 	if check {
 		out := resumeCheckOutput{
@@ -159,6 +190,32 @@ func cmdResume(args []string, stdout, stderr io.Writer) int {
 		}
 	}
 
+	selectedSnap, snapErr := store.LoadRun(selection.SelectedRunID)
+	if snapErr != nil {
+		_, _ = fmt.Fprintf(stderr, "error: failed to inspect selected run %q: %v\n", selection.SelectedRunID, snapErr)
+		return 1
+	}
+	waiting := waitingHumanSnapshot(selectedSnap)
+	if waiting {
+		if !continueFlag && !feedbackSet {
+			_, _ = fmt.Fprintf(stderr, "error: run %q is waiting for human review; pass exactly one of -continue or -feedback\n", selection.SelectedRunID)
+			return 2
+		}
+	} else if humanFlagGiven {
+		_, _ = fmt.Fprintf(stderr, "error: -continue and -feedback are only valid for runs with status waiting_human (run %q)\n", selection.SelectedRunID)
+		return 2
+	}
+	var humanAction engine.HumanAction
+	feedbackValue := ""
+	if waiting {
+		if continueFlag {
+			humanAction = engine.HumanActionContinue
+		} else {
+			humanAction = engine.HumanActionFeedback
+			feedbackValue = feedback
+		}
+	}
+
 	var timeoutOverride *time.Duration
 	if timeoutSet {
 		v := timeout
@@ -186,11 +243,18 @@ func cmdResume(args []string, stdout, stderr io.Writer) int {
 		LogLevel:         level,
 		TimeoutOverride:  timeoutOverride,
 		EnableSaveOutput: saveOutput,
+		ParentSessionID:  parentSession,
+		HumanAction:      humanAction,
+		Feedback:         feedbackValue,
 		OnStepStart: func(index, total int, stepID string) {
 			_, _ = fmt.Fprintf(stderr, "[%d/%d] %s ...\n", index, total, stepID)
 		},
 	}
 	res, runErr := runner.Resume(ctx, opts)
+	if errors.Is(runErr, engine.ErrInvalidHumanAction) {
+		_, _ = fmt.Fprintf(stderr, "error: %v\n", runErr)
+		return 2
+	}
 	if res.RunID == "" {
 		if runErr == nil {
 			runErr = errors.New("resume produced no run id")
@@ -203,7 +267,7 @@ func cmdResume(args []string, stdout, stderr io.Writer) int {
 		_, _ = fmt.Fprintf(stderr, "error: failed to write report: %v\n", err)
 		return 1
 	}
-	if runErr != nil || res.Status != engine.StatusSucceeded {
+	if runErr != nil || !runExitedOK(res, runErr) {
 		logPath := filepath.Join(runDir, "alurai.log.jsonl")
 		if info, err := os.Stat(logPath); err == nil && info.Mode().IsRegular() {
 			_, _ = fmt.Fprintf(stderr, "detail: %s\n", logPath)
@@ -211,6 +275,42 @@ func cmdResume(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 	return 0
+}
+
+func waitingHumanSnapshot(snap engine.RunSnapshot) bool {
+	return snap.Status == engine.StatusWaitingHuman || snap.Resume.Next.Kind == "human_gate"
+}
+
+// normalizeResumeArgs allows the run-id positional argument to appear before
+// or between flags (for example `alurai resume <run-id> -continue -dir .`),
+// while preserving Go flag parsing semantics for the flags themselves.
+func normalizeResumeArgs(args []string) []string {
+	valueFlags := map[string]bool{
+		"dir": true, "timeout": true, "log-level": true, "parent-session": true, "feedback": true,
+	}
+	flagArgs := make([]string, 0, len(args))
+	var positional []string
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--" {
+			positional = append(positional, args[i+1:]...)
+			break
+		}
+		if a == "-" || !strings.HasPrefix(a, "-") {
+			positional = append(positional, a)
+			continue
+		}
+		flagArgs = append(flagArgs, a)
+		trimmed := strings.TrimLeft(a, "-")
+		name := trimmed
+		if eq := strings.IndexByte(trimmed, '='); eq >= 0 {
+			name = trimmed[:eq]
+		} else if valueFlags[name] && i+1 < len(args) {
+			i++
+			flagArgs = append(flagArgs, args[i])
+		}
+	}
+	return append(flagArgs, positional...)
 }
 
 func runIDValue(runID *string) string {
@@ -257,5 +357,5 @@ func printSafeCandidates(w io.Writer, dir string, candidates []engine.RunSummary
 		_, _ = fmt.Fprintf(w, "- run_id: %s\n  flow: %s\n  status: %s\n  last_step: %s\n  progress: %s\n  updated_at: %s\n",
 			c.RunID, c.FlowName, c.Status, c.LastStep, c.Progress, c.UpdatedAt)
 	}
-	_, _ = fmt.Fprintln(w, "Run `alurai resume <run-id>` to choose one explicitly.")
+	_, _ = fmt.Fprintln(w, "Run `alurai resume <run-id>` to choose one explicitly; add `-continue` or `-feedback <text>` when the run is waiting_human.")
 }

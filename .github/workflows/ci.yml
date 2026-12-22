@@ -42,8 +42,8 @@ jobs:
       - name: Test
         run: go test ./... -count=1
 
-      - name: Race test store, engine, and CLI
-        run: go test -race ./internal/store/filerun ./internal/engine ./cmd/alurai -count=1
+      - name: Race test store, engine, harness, and CLI
+        run: go test -race ./internal/store/filerun ./internal/engine ./internal/harness/opencode ./cmd/alurai -count=1
 
       - name: Build
         run: go build ./...

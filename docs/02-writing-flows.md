@@ -10,7 +10,9 @@ template file with `prompt_file` (for example `.alurai/skills/<step-id>/SKILL.md
 `prompt` and `prompt_file` are mutually exclusive; exactly one is required. See
 [Per-step skill files](#per-step-skill-files-prompt_file). Optional
 `on_failure` controls bounded retries and failure jumps; see
-[Failure handling](#failure-handling-on_failure).
+[Failure handling](#failure-handling-on_failure). Optional `human_gate` pauses
+the run for chat/CLI human review after a step succeeds; see
+[Human verification gates](#human-verification-gates-human_gate).
 
 ## Starter flow
 
@@ -34,13 +36,15 @@ alurai validate
 
 ## Complete example
 
-A complete flow using every currently supported field (`version`, `name`,
+A complete flow using every field in the bundled example (`version`, `name`,
 `steps`, `id`, `type`, `prompt` / `prompt_file`, optional `agent`, optional
 `model`, optional `output`, optional `route`, flow-level and step-level
-`on_failure`) and every prompt variable, including `.Loop` and `.Failure`. A
-copy is in [`examples/flow-complete.yaml`](../examples/flow-complete.yaml);
-the referenced prompt file is
-[`examples/skills/plan/SKILL.md`](../examples/skills/plan/SKILL.md):
+`on_failure`) and the prompt variables used there, including `.Loop` and
+`.Failure`. The optional per-step `human_gate` is covered in
+[Human verification gates](#human-verification-gates-human_gate) below and is
+not present in the bundled example. A copy is in
+[`examples/flow-complete.yaml`](../examples/flow-complete.yaml); the referenced
+prompt file is [`examples/skills/plan/SKILL.md`](../examples/skills/plan/SKILL.md):
 
 ```yaml
 # Complete example of every flow field currently supported by Alurai.
@@ -208,7 +212,9 @@ and requires an `output` contract; see
 loads a step prompt template from a bounded file (mutually exclusive with
 `prompt`); see [Per-step skill files](#per-step-skill-files-prompt_file).
 `on_failure` (flow-level default or step-level override) configures retries and
-failure jumps; see [Failure handling](#failure-handling-on_failure).
+failure jumps; see [Failure handling](#failure-handling-on_failure). Optional
+`human_gate` pauses a run for human review after that step; see
+[Human verification gates](#human-verification-gates-human_gate).
 
 > **Permissions for implementation steps:** in terminal mode each step runs
 > through `opencode run`, which cannot prompt for permissions. If a step needs
@@ -235,6 +241,7 @@ failure jumps; see [Failure handling](#failure-handling-on_failure).
 | `steps[].model` | no | OpenCode default | `provider/model` format; see `opencode models` |
 | `steps[].output` | no | – | validated JSON output contract (`format: json` + `schema`); see [Validated JSON output](#validated-json-output-output) |
 | `steps[].route` | no | – | bounded routing rules evaluated after validated JSON output; see [Bounded routing and loops](#bounded-routing-and-loops-route) |
+| `steps[].human_gate` | no | – | optional mapping with only `question`; pauses the run in `waiting_human` after this step succeeds for review/revision; see [Human verification gates](#human-verification-gates-human_gate) |
 | `steps[].on_failure` | no | flow-level or default | step-level failure policy; replaces the flow-level policy entirely; see [Failure handling](#failure-handling-on_failure) |
 | `on_failure` (top level) | no | abort, no retry | flow-level default failure policy for steps without their own `on_failure`; see [Failure handling](#failure-handling-on_failure) |
 
@@ -254,6 +261,9 @@ the following data fields and one explicit file helper:
 | `{{ .Failure.Step }}` | string | Step id of the step whose final failure triggered the most recent `on_failure` `goto` (`""` before any failure jump). | Every step; zero value during `validate` |
 | `{{ .Failure.Round }}` | integer | 1-based failure-jump count for the failing step's policy (`0` before any failure jump). | Every step; zero value during `validate` |
 | `{{ .Failure.Error }}` | string | Log-safe error message of the failure that triggered the most recent `on_failure` `goto` (`""` before any failure jump). | Every step; zero value during `validate` |
+| `{{ .Human.Feedback }}` | string | The user's feedback for the most recent successful human-gate revision (`""` before any revision). | Every step; zero value during `validate` and on the initial run |
+| `{{ .Human.Round }}` | integer | 1-based successful revision round for the gate (`0` before any revision). | Every step; zero value during `validate` and on the initial run |
+| `{{ .Human.PreviousOutput }}` | string | Effective output of the gated step before that revision (`""` before any revision). | Every step; zero value during `validate` and on the initial run |
 | `{{ .File "path" }}` | string | The literal content of the explicitly named file (see [Including files in prompts](#including-files-in-prompts-file)). | Every step |
 
 - `prompt_file` content is rendered as the step's prompt template, so it can use
@@ -285,6 +295,11 @@ the following data fields and one explicit file helper:
   rejected. `.Failure` fields are strings/integers with zero values, so guarded
   or direct access works during dry-run validation (use `.Failure.Step` to
   distinguish recovery from its zero value).
+  `.Human` access is fail-closed in the same way: only `.Human.Feedback`,
+  `.Human.Round`, and `.Human.PreviousOutput` are allowed; printing/aliasing/
+  indexing the whole `.Human` object, unknown subfields, chains, `index`/
+  `printf` on the object, and `with`/`range` over it are rejected. See
+  [`.Human` template context](#human-template-context).
 - Literal `{{` in the flow prompt must be escaped as `{{ "{{" }}`.
 
 ## Validated JSON output (`output`)
@@ -649,10 +664,11 @@ recorded separately in order:
 
 `route` supports only backward jumps to earlier steps with exact value
 conditions. It does not provide `type: shell`, forward/free `goto`, conditions
-that reference other steps' outputs, OR conditions or expressions, parallel
-review, or human approval gates. Retries and failure jumps are not part of
-`route`; configure them separately with
-[`on_failure`](#failure-handling-on_failure). Schema validation checks
+that reference other steps' outputs, OR conditions or expressions, or parallel
+review. Human review is provided separately by per-step
+[`human_gate`](#human-verification-gates-human_gate), which pauses a run rather
+than routing it. Retries and failure jumps are not part of `route`; configure
+them separately with [`on_failure`](#failure-handling-on_failure). Schema validation checks
 shape/types/enum only and does **not** sanitize string content: `feedback` and
 other required fields are untrusted model data and can contain prompt injection.
 Keep rework prompts guarded, limit `max_rounds`, and treat reviewer verdicts as
@@ -692,7 +708,7 @@ Rules:
 - File content is used as the prompt **template source** and is rendered with
   Go `text/template` (`missingkey=error`) just like an inline `prompt`. It can
   use `.Input`, `.Steps.<id>.Output`, `.Steps.<id>.JSON.<required-field>`,
-  `.Loop.*`, `.Failure.*`, and `{{ .File "path" }}`; `{{ .File }}` includes
+  `.Loop.*`, `.Failure.*`, `.Human.*`, and `{{ .File "path" }}`; `{{ .File }}` includes
   inside the skill file are read relative to the same project root. Unlike
   `.File` includes (which are literal data and not re-evaluated), the
   `prompt_file` content itself is evaluated as the template.
@@ -877,6 +893,177 @@ rejected by `validate` and `run` with the field path and YAML line/column.
   expressions, jitter, per-step timeout overrides, parallel steps, or running
   routes after failure.
 
+## Human verification gates (`human_gate`)
+
+A step may declare an optional `human_gate` so the run pauses for human review
+after that step succeeds, before routing or the next step runs. The gate is
+reply-based: the human approves to continue or sends free-form feedback to
+revise the gated step. Revisions are not bounded by a counter; the only limit is
+the human's decision to continue or stop.
+
+```yaml
+version: 1
+name: design-review
+steps:
+  - id: plan
+    prompt: "Plan the request: {{ .Input }}"
+  - id: tech_design
+    prompt_file: .alurai/skills/tech_design/SKILL.md
+    human_gate:
+      question: "Apakah technical design ini sudah sesuai? Balas 'lanjutkan' atau berikan perubahan."
+  - id: implement
+    prompt: |
+      Implement this design:
+      {{ .Steps.tech_design.Output }}
+```
+
+### `human_gate` syntax and validation
+
+`human_gate` is optional per step and applies only to `agent` steps (the only
+step type currently supported). It is a YAML mapping with only one optional
+field:
+
+- `question` (optional): a non-empty, non-whitespace-only string. Multiline and
+  Unicode text is accepted and stored verbatim. It is shown to the human as the
+  review question.
+- `human_gate: {}` (or omitting `question`) is valid and uses the deterministic
+  default question: `Review step <id> output: reply to continue or provide changes.`
+  (with `<id>` replaced by the step id).
+
+Unknown fields (for example `max_revisions`), non-mapping values, duplicate
+keys, and empty/whitespace/badly typed questions are rejected by both `validate`
+and `run` with the step context, the YAML field path (for example
+`human_gate.question`), and the YAML line/column. Like `output`, `route`, and
+`on_failure`, `human_gate` is validated offline in a pre-pass before any prompt
+is rendered and before any `prompt_file`/`.File` file is read, so invalid gate
+configuration fails before a run is created, the harness is called, or
+`.alurai/runs/` is written.
+
+### Execution and `waiting_human`
+
+- After a gated step succeeds and its `output` JSON (if declared) is validated,
+  the engine stops **before** evaluating `route` and before calling the next
+  step. The step attempt is recorded `succeeded`, its output and state are
+  saved, the run lock is released, and the run status becomes `waiting_human`
+  with `exit` code `0` (the default report is described in
+  [Run flows from the terminal](03-running-terminal.md#example-final-reports)).
+- `waiting_human` is not a failure and has no deadline: the Alurai process may
+  exit, and the run can be resumed later with `alurai resume` (or in chat via
+  `/run-flow --resume` / the `alurai_respond` tool). A step that fails, times
+  out, produces empty output, or produces invalid JSON uses `on_failure` as
+  usual; the gate is not evaluated for a failed attempt.
+- State records the gate step id, question, current revision round, the child
+  session id when reusable, and the pending `human_gate` cursor. `run.json`
+  keeps all existing fields and adds `resume.human_gate` and `resume.human`
+  (see [Artifacts and logs](06-artifacts-and-logs.md)).
+
+### Responding: continue vs feedback
+
+A `waiting_human` run requires exactly one action:
+
+- **continue** (`alurai resume ... -continue`, `alurai_respond` action
+  `continue`, or `/run-flow --resume` in chat): approves the reviewed output and
+  continues from after the gate with the existing output. The gated step is not
+  rerun. If the step also has `route`, routes are evaluated normally using the
+  effective output (including `.JSON`); if a route later jumps back to the
+  gated step, the gate applies again. `max_rounds` and other bounds still apply.
+- **feedback** (`alurai resume ... -feedback "<text>"` or `alurai_respond`
+  action `revise` with `feedback`): reruns only the gated step as the next
+  attempt with the human's feedback, then returns the run to `waiting_human`
+  with the gate question asked again.
+
+Feedback revision rules:
+
+- **Unlimited revisions.** There is no `max_revisions` setting. Each successful
+  revision increments the gate revision round (`1`, `2`, `3`, ...); the initial
+  gate is round `0`. Automatic loops (`route`/`on_failure`) stay bounded by
+  their existing `max_rounds`/`retry.max_attempts` settings.
+- **Attempt history is additive.** Each revision is a new step attempt with the
+  next attempt number and separate `.attempt-N` artifacts; earlier attempts,
+  outputs, and `run.json` entries are never overwritten.
+- **Effective output changes only on success.** A successful revision replaces
+  `.Steps.<id>.Output` and (when the step has an `output` contract) the
+  validated `.Steps.<id>.JSON` used by later steps. If a revision fails
+  (execution error, timeout, empty output, or invalid JSON schema), the failed
+  attempt is recorded, the previous successful output remains effective, and
+  the run stays `waiting_human` so you can send more feedback or continue.
+  Revision failures never trigger automatic `on_failure` retries or `goto`
+  jumps; one feedback action performs at most one revision attempt (plus the
+  session fallback described below when the child session is unavailable).
+- **Feedback is passed verbatim** as one argument (no shell expansion) and is
+  limited to **1 MiB (1,048,576 bytes)**; empty/whitespace-only or oversized
+  feedback is rejected as invalid usage without changing state. Cancellation
+  during a revision records the failed attempt, keeps the previous output and
+  `waiting_human` state, and releases the lock.
+
+### Revision sessions: reuse vs fallback
+
+- **Chat child-session mode (`-parent-session`, `/run-flow`, `alurai_respond`):**
+  when the gate recorded a reusable child session id, the revision reuses that
+  same session instead of creating a new subagent. The prompt is a short
+  message containing the human's feedback and an explicit instruction to update
+  the previous output and return only the complete revised output (not a diff
+  or summary). The harness reads the message baseline before prompting, polls
+  the same session, and takes only the new assistant turn's output and tool
+  errors; previous turns are not mixed in. The same session id is kept for the
+  next revision.
+- **Fallback when the child session is unavailable:** if the session was
+  deleted/gone or the API reports 404/410/session not found, the revision is
+  not fatal. Alurai creates a new child session under the same parent chat and
+  sends the re-rendered initial step prompt (current template data, including
+  `.Human`) followed by a deterministic human-input block with the feedback and
+  the same "return only the complete revised output" instruction. The new
+  session id is stored for later revisions. Transient/network/500 errors are
+  ordinary revision failures, not session-gone fallbacks.
+- **Terminal mode (no child session):** revisions always start a new
+  `opencode run` process with the re-rendered initial prompt plus the
+  human-input block. A terminal run never reuses a child session.
+
+### `.Human` template context
+
+The `.Human` template context exposes the latest successful human revision:
+
+| Field | Type | Value | Zero value |
+|---|---|---|---|
+| `.Human.Feedback` | string | Feedback from the most recent successful revision | `""` |
+| `.Human.Round` | integer | 1-based successful revision round | `0` |
+| `.Human.PreviousOutput` | string | Effective output of the gated step before that revision | `""` |
+
+- `.Human` is the zero value during `validate` dry-runs and on the initial run
+  (before any revision). It is filled when a revision attempt runs (including
+  fallback prompt rendering) and persists for following steps until the next
+  successful revision replaces it. Failed revisions do not change `.Human`.
+- Access is fail-closed: only `.Human.Feedback`, `.Human.Round`, and
+  `.Human.PreviousOutput` are allowed. Printing/aliasing/indexing/iterating the
+  whole object, unknown fields, chains, `printf "%v" .Human`, `with`/`range`
+  over `.Human`, and access through variables/aliases are rejected during
+  `validate` and render.
+- Guard rework-style branches that assume non-empty values so dry-run
+  validation passes with the zero context, for example
+  `{{- if .Human.Round }}...{{- end }}`.
+- **Do not duplicate feedback in the gated step's own prompt template.**
+  Fallback/terminal revisions always append the human-input block (feedback plus
+  the full-output instruction) after the rendered initial prompt, and session
+  reuse sends the short feedback prompt instead; feedback is delivered even if
+  the template never mentions `.Human`. Echoing `.Human.Feedback` in the gated
+  step template would include the feedback twice on fallback/terminal revisions.
+  Use `.Human` for guards/conditions or in following steps instead.
+
+### Interaction with `route`, `on_failure`, and limits
+
+- A gated step may also have `route`; when it succeeds the gate pauses first,
+  and routes are evaluated only after a `continue` action. Revision attempts do
+  not evaluate `route` or `on_failure`; after a successful revision the run is
+  `waiting_human` again, and the route is evaluated only when the human
+  continues.
+- If a failed gated step has `on_failure` retry/goto, those apply normally to
+  the initial execution; a gate is never created for a failed attempt. After a
+  gate exists, revision failures follow the revision rules above instead of
+  `on_failure`.
+- Human revisions are intentionally not auto-bounded; automatic model loops
+  remain bounded. `waiting_human` has no timeout while waiting (the per-step
+  `-timeout` applies only to the actual attempt, including a revision attempt).
+
 ## Including files in prompts (`.File`)
 
 Use `{{ .File "path" }}` inside `steps[].prompt` to include an explicitly named
@@ -950,14 +1137,17 @@ Details:
 Every run stores its core state (`flow.yaml` snapshot, `run.json`, successful
 step outputs, lock) under `.alurai/runs/<run-id>/`, so `alurai resume` (or
 `/run-flow --resume` in chat) can continue it after interruption, timeout,
-failure, or process death. Resume does not change the flow language or
-`route`/`on_failure` semantics:
+failure, a human gate, or process death. Resume does not change the flow
+language or `route`/`on_failure` semantics:
 
 - `alurai resume` (CLI) / `/run-flow --resume` (chat) selects candidates
   deterministically: 0 resumable runs is an error, 1 is resumed automatically,
   and more than 1 prints safe candidate metadata and requires an explicit run
-  ID. A `succeeded` run cannot be resumed; an active lock rejects resume, while
-  a stale lock from a dead owner is cleared on Unix.
+  ID. A `succeeded` run cannot be resumed; `waiting_human` runs are resumable;
+  an active lock rejects resume, while a stale lock from a dead owner is cleared
+  on Unix. A `waiting_human` run requires exactly one of `-continue` or
+  `-feedback <text>` (chat `/run-flow --resume` passes `-continue`
+  automatically; `alurai_respond` handles chat replies).
 - Resume validates and runs the saved `flow.yaml` snapshot offline against the
   project root; edits to project flow files after the run started are ignored.
   `prompt_file`/skill files and `{{ .File "path" }}` files are read again when
@@ -966,8 +1156,14 @@ failure, or process death. Resume does not change the flow language or
 - Already succeeded steps are not rerun. A failed or interrupted step runs again
   as a new attempt with the next attempt number and the same `run_id`; older
   attempts and output files remain recorded. Restored `.Steps.<id>.Output`,
-  `.Steps.<id>.JSON`, `.Loop`, `.Failure`, and pending transitions keep the next
-  prompt identical to an uninterrupted run when referenced files are unchanged.
+  `.Steps.<id>.JSON`, `.Loop`, `.Failure`, `.Human`, and pending transitions
+  (including `human_gate`) keep the next prompt identical to an uninterrupted
+  run when referenced files are unchanged. For `waiting_human`, `continue`
+  skips the gated step and evaluates pending routes/next steps with the existing
+  output; `feedback` runs one revision attempt (unbounded rounds) with the
+  reuse/fallback session rules above. A waiting run has no timeout; the lock is
+  released while waiting and re-acquired for resume. Revision failures keep the
+  previous effective output and `waiting_human` status.
 - `route` counters per route entry and failure-jump counters per step are not
   reset by resume, so `max_rounds` bounds still apply and an exhausted limit
   fails safely again. The retry budget (`on_failure.retry.max_attempts`) is
@@ -975,14 +1171,19 @@ failure, or process death. Resume does not change the flow language or
   in `run.json` and the report. `on_failure` `abort`/`goto` continues to behave
   normally after resume.
 - Core state and successful step output files are always saved and can contain
-  your input and model output (including validated JSON values); `-save-output`
-  additionally saves prompts, events, stderr, and logs for attempts. Treat
+  your input, model output (including validated JSON values), and human-gate
+  feedback/reviewed output; `-save-output` additionally saves prompts (including
+  feedback blocks/`.Human` values), events, stderr, and logs for attempts. Treat
   `.alurai/runs/` as sensitive local data, exclude it from git, and do not share
-  it. A resumed run keeps its stored `-save-output` setting; the flag on resume
-  only OR-enables it. Two runs in the same project that edit the same files at
-  the same time are not coordinated (the lock is per run). Chat resume paths
-  are `/run-flow --resume` and `/run-flow --resume=<run-id>`; plain chat text is
-  not treated as a resume command.
+  it. There is no encryption at rest and no automatic cleanup. A resumed run
+  keeps its stored `-save-output` setting; the flag on resume only OR-enables it.
+  Two runs in the same project that edit the same files at the same time are
+  not coordinated (the lock is per run). Chat resume paths are
+  `/run-flow --resume` and `/run-flow --resume=<run-id>` (a waiting run is
+  continued automatically); plain chat text is not treated as a general resume
+  command, though an active `waiting_human` reply is handled via hidden
+  instruction + `alurai_respond` (best effort; CLI `alurai resume` is the
+  deterministic fallback).
 
 See [Run flows from the terminal](03-running-terminal.md#resuming-an-unfinished-run)
 and [Artifacts and logs](06-artifacts-and-logs.md) for the full candidate,
@@ -992,8 +1193,9 @@ layout, and privacy details.
 
 - YAML is decoded strictly: unknown fields are rejected; only one YAML document
   is allowed.
-- `output` contracts, `route` configuration, and `on_failure` policies
-  (format/schema subset/`required`/`enum`, `when`/`goto`/`max_rounds`,
+- `output` contracts, `route` configuration, `human_gate` mappings, and
+  `on_failure` policies (format/schema subset/`required`/`enum`,
+  `when`/`goto`/`max_rounds`, `human_gate.question`,
   `retry`/`max_attempts`/`delay`/`backoff`/`max_delay`,
   `action`/`goto`/`max_rounds`, duplicate YAML keys, unknown YAML fields, and
   field names) are validated with step context and YAML line/column locations.
@@ -1004,11 +1206,11 @@ layout, and privacy details.
 - `prompt` versus `prompt_file` is validated (exactly one, non-empty, no both).
 - `validate` dry-run renders every step prompt (inline or loaded from
   `prompt_file`) with sample JSON values for required fields of previous steps
-  and zero `.Loop`/`.Failure` contexts, and rejects invalid
-  `.JSON`/`.Loop`/`.Failure` references (optional/undeclared fields, steps
-  without contracts, self/forward references, whole-object access, aliasing,
-  dynamic keys) as well as invalid `.File`/`prompt_file` uses, without calling
-  OpenCode or a model and without creating run artifacts.
+  and zero `.Loop`/`.Failure`/`.Human` contexts, and rejects invalid
+  `.JSON`/`.Loop`/`.Failure`/`.Human` references (optional/undeclared fields,
+  steps without contracts, self/forward references, whole-object access,
+  aliasing, dynamic keys) as well as invalid `.File`/`prompt_file` uses, without
+  calling OpenCode or a model and without creating run artifacts.
 - `validate` reads and checks every file referenced by `.File` or `prompt_file`
   in every step, without calling OpenCode or a model and without creating run
   artifacts. It uses the current working directory as the project root for

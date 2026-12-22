@@ -10,9 +10,10 @@ Install or upgrade the plugin first if you have not already:
 
 The plugin exposes a small set of leading command flags (`--flow`,
 `--resume`/`--resume=<run-id>`, `--save-output`, `--`) and maps them to
-`alurai`'s CLI. For the complete CLI flag list, defaults, exit codes, and flag
-syntax, see [CLI reference](07-cli-reference.md). Flags that are only available
-on the CLI (for example `-timeout`, `-log-level`, `-dir`, `-harness`, `-bin`,
+`alurai`'s CLI, plus an `alurai_respond` tool for replying to a `waiting_human`
+run. For the complete CLI flag list, defaults, exit codes, and flag syntax, see
+[CLI reference](07-cli-reference.md). Flags that are only available on the CLI
+(for example `-timeout`, `-log-level`, `-dir`, `-harness`, `-bin`,
 `-parent-session`) cannot be passed through `/run-flow`.
 
 ## File installed
@@ -23,25 +24,34 @@ Global installation writes (a project-local install uses
 - `plugins/alurai.ts` — OpenCode server plugin. On load it registers:
   - the `/run-flow` command (with leading `--flow <path>` / `--flow=<path>`,
     `--resume` / `--resume=<run-id>`, and `--save-output` flags; `--` ends flag
-    parsing), and
-  - the `alurai_run` tool used by the current chat agent to invoke `alurai`.
+    parsing),
+  - the `alurai_run` tool used by the current chat agent to invoke `alurai`, and
+  - the `alurai_respond` tool used by the current chat agent to approve
+    (`action: "continue"`) or revise (`action: "revise"`, required `feedback`
+    verbatim) a `waiting_human` run owned by this chat session, with optional
+    explicit `run_id` when needed. Unknown properties are ignored and invalid
+    actions/empty feedback/unsafe run ids are rejected without spawning.
 
 Each `/run-flow` command stores a pending request keyed by the chat session
 (10-minute expiry): either a `run` request (`input`, optional `flow`,
 `save_output`) or a `resume` request (optional explicit `run-id`,
-`save_output`). The `alurai_run` tool schema declares no properties, so the
-agent calls it without arguments; the tool consumes that request once and
-ignores any arguments supplied by the model (including any `flow` field the
-model might invent).
+`save_output`, and whether the candidate is `waiting_human`). The `alurai_run`
+tool schema declares no properties, so the agent calls it without arguments; the
+tool consumes that request once and ignores any arguments supplied by the model
+(including any `flow` field the model might invent).
 
 For a `run` request the plugin spawns `alurai run -parent-session
 <chat-session-id> -dir .` (plus `-flow <path>` only when `--flow` was given,
 and `-save-output` only when requested) in the project directory, passing the
 input as one `-input` argument and the flow path as a separate `-flow` argument.
 For a `resume` request it spawns `alurai resume -parent-session
-<chat-session-id> -dir .` (plus `-save-output` when requested and the explicit
-run ID when given; never `-input` or `-flow`). Both use direct argv with no
-shell, and the plugin sends `SIGINT` to `alurai` when the tool is canceled.
+<chat-session-id> -dir .` (plus `-save-output` when requested, `-continue` when
+the selected candidate is `waiting_human`, and the explicit run ID when given;
+never `-input` or `-flow`). `alurai_respond` spawns `alurai resume <run-id>
+-continue` or `alurai resume <run-id> -feedback <text>` with `-dir .` and
+`-parent-session <chat-session-id>` (plus `-save-output` when the waiting state
+for that run was recorded with it). All spawns use direct argv with no shell,
+and the plugin sends `SIGINT` to `alurai` when the tool is canceled.
 
 OpenCode discovers project plugins under `.opencode/plugins/` and global
 plugins under `~/.config/opencode/plugins/` (or `$XDG_CONFIG_HOME/opencode/plugins/`).
@@ -114,21 +124,95 @@ in the same project from this chat session:
   With `--resume=<run-id>` the selected run must belong to this project and
   chat session and be resumable (not succeeded, not locked by an active
   process); otherwise it fails with a clear error.
+- If the selected resumable run has status `waiting_human`, `/run-flow
+  --resume` (or `/run-flow --resume=<run-id>`) passes `-continue` to `alurai
+  resume`, so it approves the reviewed output and continues the flow. To request
+  a revision instead, reply in chat via `alurai_respond` (action `revise`) or
+  use terminal `alurai resume <run-id> -feedback "<text>"`.
 - The pre-check is read-only and runs before the pending invocation, hidden
   instruction, or harness. After it succeeds, the agent calls `alurai_run`
   once without arguments; the plugin ignores model arguments and resumes the
-  bound run with `-parent-session <chat-session> -dir .` (plus `-save-output`
-  and the explicit run ID when present). Cancellation uses the same interrupt
-  path without a retry.
+  bound run with `-parent-session <chat-session> -dir .` (plus `-save-output`,
+  `-continue` for a waiting run, and the explicit run ID when present).
+  Cancellation uses the same interrupt path without a retry.
 - The resumed run uses its saved `flow.yaml` snapshot (validated offline
   against the project directory), not the latest flow file; `prompt_file` and
   `.File` references are re-read for new attempts. Succeeded steps are not
   rerun; failed/interrupted steps run again as the next attempt under the same
   run ID. See
   [Resuming an unfinished run](03-running-terminal.md#resuming-an-unfinished-run).
-- A plain chat message such as `lanjutkan` or `resume` is **not** detected as a
-  resume command; the supported chat paths are `/run-flow --resume` and
-  `/run-flow --resume=<run-id>`.
+- For a waiting run the deterministic fallback is terminal `alurai resume
+  <run-id> -continue` or `alurai resume <run-id> -feedback "<text>"` (and
+  `/run-flow --resume=<run-id>` for continue). A plain chat message such as
+  `lanjutkan` or `resume` is **not** a `/run-flow --resume` command; while a
+  run is actively `waiting_human` for this chat session, its reply is classified
+  by the parent agent per the hidden instruction and handled through
+  `alurai_respond` (best effort; see [Human verification gates in
+  chat](#human-verification-gates-in-chat)).
+
+### Human verification gates in chat
+
+When a flow step declares `human_gate`, the run (or `/run-flow --resume`, or
+`alurai_respond`) returns a `waiting_human` report. The chat tool result is
+formatted as a review message with:
+
+- `Status: waiting_human`, flow, run ID, steps, gate step, gate round, gate
+  question, state, and artifacts, and
+- the reviewed step's Markdown output under **Output to review**, followed by a
+  short prompt telling you to reply to approve (for example `lanjutkan` or
+  `continue`) or describe the changes you want.
+
+The hidden instruction on the parent turn after the tool result tells the model
+to display the reviewed output and gate question and **wait** for your reply; it
+must not continue or revise on its own. On your next chat reply, a hidden
+context instruction classifies the message best-effort:
+
+- An approval/continue reply (for example `lanjutkan`, `setuju`, `approve`,
+  `continue`, `ok`) tells the parent to call `alurai_respond` once with action
+  `continue`.
+- A request for changes tells the parent to call `alurai_respond` once with
+  action `revise` and `feedback` set to your message **verbatim** (not
+  summarized or shortened). The tool enforces the action, the session/project
+  binding, and the verbatim argv spawn.
+
+`alurai_respond` selects only a `waiting_human` run owned by this project and
+`parent_session_id`; it never picks a run from another chat session. If more
+than one `waiting_human` run matches this session, it refuses to guess and
+returns a safe candidate list (`run_id`, flow, status, progress) with explicit
+options: call `alurai_respond` again with an explicit `run_id`, run `alurai
+resume <run-id> -continue` or `-feedback <text>` in the terminal, or use
+`/run-flow --resume=<run-id>` to continue. It calls read-only `alurai resume
+-check` before spawning any mutating resume; non-waiting runs in the same
+session do not block selecting the single waiting run.
+
+Revision semantics in chat:
+
+- On `/run-flow`, a revision reuses the gated step's native child session when
+  it still exists: the same subagent receives a short prompt with your feedback
+  and an instruction to return only the complete revised output. Only the new
+  assistant turn is read, and the same session is kept for later revisions.
+- If the child session is gone/deleted (404/410/session not found), the revision
+  creates a new child session under the same parent chat and sends the
+  re-rendered initial step prompt plus your feedback block. Terminal mode
+  (`-parent-session` omitted) always uses a new `opencode run` process with the
+  re-rendered prompt plus feedback. The new session id is stored for later
+  revisions.
+- Each successful revision updates the effective step output/JSON and asks the
+  gate question again (`waiting_human` with the incremented gate round). There
+  is no revision limit; only your decision to continue (or stop/abandon) ends
+  the loop. A failed/timed-out/invalid-JSON revision keeps the previous output
+  and `waiting_human` state so you can reply with feedback again or approve.
+- Feedback is stored in local run state/prompt artifacts as sensitive data and
+  is passed verbatim to `alurai` as a direct argument (no shell). It is not
+  echoed in logs, safe errors, or candidate lists; the reviewed output and gate
+  question are shown in chat by design.
+
+The plugin's waiting state (run ID, save flag) is in memory with a 10-minute
+TTL, and OpenCode's chat-message hook was not verified for this integration.
+After a plugin restart, TTL expiry, or a model misclassification, the context
+hook may not inject the waiting instruction, but explicit `alurai_respond`
+still runs the read-only `-check` binding and the deterministic terminal
+`alurai resume` / `/run-flow --resume=<run-id>` paths remain available.
 
 ### Flag parsing
 
@@ -139,7 +223,7 @@ the CLI flags documented in [CLI reference](07-cli-reference.md):
 | Chat flag | Value syntax | Notes |
 |---|---|---|
 | `--flow <path>` or `--flow=<path>` | Space-separated or `=` | Single-dash aliases `-flow` / `-flow=` are accepted. Last value wins. |
-| `--resume` | Bare flag (no value) | Single-dash alias `-resume` is accepted. Automatic only when exactly one candidate matches this chat session/project. |
+| `--resume` | Bare flag (no value) | Single-dash alias `-resume` is accepted. Automatic only when exactly one candidate matches this chat session/project. A `waiting_human` candidate is continued automatically (`-continue`). |
 | `--resume=<run-id>` | `=` form only | Single-dash alias `-resume=<run-id>` is accepted. Run ID must match `[A-Za-z0-9][A-Za-z0-9._-]{0,127}`. `--resume=` (empty) is rejected. Cannot be combined with `--flow` or input. |
 | `--save-output` | Bare flag (no value) | Single-dash alias `-save-output` is accepted. `--save-output=true` is not recognized in chat. |
 | `--` | End of flags | Everything after it is literal input. |
@@ -198,8 +282,8 @@ the CLI flags documented in [CLI reference](07-cli-reference.md):
    outgoing model context by the plugin's scoped context hook, and is never
    rendered in the chat bubble. The parsed run request (`input`, optional
    `flow`, `save_output`) or resume request (optional explicit `run-id`,
-   `save_output`) is stored as a pending invocation for that session
-   (10-minute expiry), not left to the model to forward.
+   `save_output`, waiting-continue flag) is stored as a pending invocation for
+   that session (10-minute expiry), not left to the model to forward.
 3. The current agent calls `alurai_run` without arguments (its schema declares
    no properties); the tool consumes the pending invocation once, ignoring any
    model-supplied arguments. For a `run` request it
@@ -207,8 +291,12 @@ the CLI flags documented in [CLI reference](07-cli-reference.md):
    when selected and `-save-output` when requested) and passes non-empty input
    as a separate `-input` argument. For a `resume` request it spawns `alurai
    resume -parent-session <chat-session> -dir .` plus `-save-output` when
-   requested and the explicit run ID when present (no `-input`/`-flow`). Both
-   use direct argv with no shell quoting or expansion.
+   requested, `-continue` when the selected run is `waiting_human`, and the
+   explicit run ID when present (no `-input`/`-flow`). Both use direct argv with
+   no shell quoting or expansion. For a `waiting_human` run, the current agent
+   can later call `alurai_respond` (or use `/run-flow --resume` to continue) as
+   described in [Human verification gates in
+   chat](#human-verification-gates-in-chat).
 4. Alurai's deterministic engine validates the flow and runs each step
    sequentially. It calls the same `alurai run` engine, so flows with bounded `route` loops/`.Loop`, per-step
    `prompt_file`/skill templates, and `on_failure` retry/failure `goto`/
@@ -234,7 +322,12 @@ the CLI flags documented in [CLI reference](07-cli-reference.md):
      `cursor.next`), extract assistant text and tool errors, then continue to
      the next step. Step failure follows the flow's effective `on_failure`
      policy (default fail-fast: stop immediately); cancellation calls the child
-     session's `/interrupt` endpoint and never retries or jumps.
+     session's `/interrupt` endpoint and never retries or jumps. After a step
+     succeeds (and its `output` JSON validates), a `human_gate` stops with
+     `waiting_human` before route/next step instead of continuing; a revision
+     reuses that child session (short prompt, new-turn output only) or falls
+     back to a new child session under the same parent with the re-rendered
+     initial prompt plus the feedback block.
 5. While `alurai_run` runs, the normal assistant tool call shows the running
    state in the chat column, and step progress (`Alurai: <step-id> (i/N)`) is
    reported through safe `context.progress` metadata derived from Alurai's
@@ -251,6 +344,12 @@ the CLI flags documented in [CLI reference](07-cli-reference.md):
      `---` separator and compact metadata (`Status`, `Flow`, `Run ID`, `Steps`,
      `State`, `Artifacts`). Raw stdout headers, `output:`, stderr, and
      `exit_code: 0` are not shown in chat;
+   - waiting_human: a review message with `Status: waiting_human`, flow/run/
+     steps metadata, `Gate step`, `Gate round`, `Gate question`, `State`,
+     `Artifacts`, and the reviewed step output under `Output to review`; the
+     hidden instruction on that turn asks the parent to display it and wait,
+     and the next user reply drives `alurai_respond` (continue or revise). The
+     report never includes prompt, `.File`, feedback, stderr, or `exit_code: 0`;
    - failure: a safe summary with `Status: failed`, flow/run/step metadata,
      `Failed step` when present, a fixed safe error category (for example
      `step output failed validation`, `step timed out`, `step execution
@@ -278,7 +377,10 @@ the CLI flags documented in [CLI reference](07-cli-reference.md):
    `alurai.log.jsonl`, and rendered skill/prompt content are saved too. For
    child-session steps, `NN_<id>.events.ndjson` holds the collected OpenCode
    session messages as JSON lines, and `session_id` in `run.json` is the native
-   child session ID. Without `--save-output`, the chat metadata says
+   child session ID. Human-gate revisions are new attempts (`attempt-N` artifacts
+   and `run.json` entries) that never overwrite earlier ones; feedback, reviewed
+   output, and prompt content stored in state/artifacts are sensitive local data.
+   Without `--save-output`, the chat metadata says
    `Artifacts: core-only` (plus the `State:` path), and no prompt/events/stderr
    or log files exist. Core state and output files can contain your input and
    model output; treat `.alurai/runs/` as sensitive local data and exclude it
@@ -313,9 +415,30 @@ the CLI flags documented in [CLI reference](07-cli-reference.md):
 - Saved runs are never cleaned up automatically; delete old
   `.alurai/runs/<run-id>/` folders yourself when you no longer need them.
   `alurai runs list` and `alurai runs clean` do not exist yet.
-- Resume is driven only by `/run-flow --resume` or `/run-flow --resume=<run-id>`;
-  a plain chat message such as `lanjutkan` is not intercepted and will be
-  handled as an ordinary model turn.
+- Resume of interrupted/failed/waiting runs is driven by `/run-flow --resume`
+  or `/run-flow --resume=<run-id>` (a waiting run is continued automatically).
+  Outside an active `waiting_human` reply handled through `alurai_respond`, a
+  plain chat message such as `lanjutkan` is not intercepted and will be handled
+  as an ordinary model turn. OpenCode's `chat.message` hook was not verified for
+  this integration, so there is no direct chat-message interception; the
+  hidden context instruction plus `alurai_respond` is the chat path, and CLI
+  `alurai resume` is the deterministic fallback.
+- Human-gate reply classification is performed by the parent model following
+  the hidden instruction; it can misclassify a message. The tool enforces the
+  bound session/project, action, and verbatim feedback, rejects ambiguity
+  between multiple waiting runs, and accepts an explicit `run_id`; use the
+  terminal/fallback path when deterministic handling is required.
+- Waiting state tracked by the plugin is in memory (10-minute TTL). After a
+  plugin restart or TTL expiry the context hook no longer injects the waiting
+  instruction, but `alurai_respond` still performs the read-only `-check`
+  binding and `/run-flow --resume` / terminal `alurai resume` still work.
+- Human revisions are unlimited by design (only your decision ends the gate);
+  automatic `route`/`on_failure` loops remain bounded by `max_rounds` and
+  `retry.max_attempts`. A failed/timed-out/invalid-JSON revision keeps the
+  previous output and `waiting_human`; it does not trigger an automatic retry or
+  `on_failure` jump. Saved runs (including feedback/output) are never cleaned up
+  automatically and are not encrypted; delete `.alurai/runs/<run-id>/` yourself
+  when done.
 - After `/run-flow`, your session keeps its current agent and sticks to normal
   follow-up behavior; no switch back is needed.
 - The command uses Alurai's defaults: `-dir .` (the session's project

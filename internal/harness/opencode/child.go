@@ -44,6 +44,7 @@ type ChildHarness struct {
 }
 
 var _ engine.Harness = (*ChildHarness)(nil)
+var _ engine.SessionContinuer = (*ChildHarness)(nil)
 
 // NewChildSessions creates a harness that creates child sessions under
 // parentSession using the OpenCode CLI named by bin.
@@ -84,9 +85,10 @@ type childMessage struct {
 }
 
 type childAPIError struct {
-	msg       string
-	logMsg    string
-	permanent bool
+	msg         string
+	logMsg      string
+	permanent   bool
+	unavailable bool
 }
 
 func (e *childAPIError) Error() string      { return e.msg }
@@ -236,6 +238,180 @@ func (h *ChildHarness) Run(ctx context.Context, req engine.AgentRequest) (engine
 	return res, nil
 }
 
+// Continue sends a short revision prompt to an existing child session, polls
+// the same session until the new turn finishes, and returns only the assistant
+// output and tool errors of that new turn (based on the message IDs observed
+// before the prompt). A missing/removed session is mapped to
+// engine.ErrSessionUnavailable so the engine can fall back to a fresh session;
+// transient errors stay ordinary errors.
+func (h *ChildHarness) Continue(ctx context.Context, req engine.SessionContinueRequest) (engine.AgentResult, error) {
+	res := engine.AgentResult{ExitCode: -1}
+	if !validChildSessionToken(req.SessionID) {
+		return res, fmt.Errorf("%w: invalid session id", engine.ErrSessionUnavailable)
+	}
+	log := logging.FromContext(ctx).With(slog.String("component", "harness.opencode.child"))
+	start := time.Now()
+
+	before, err := h.listMessages(ctx, req.Dir, req.SessionID)
+	if err != nil {
+		if ctx.Err() != nil {
+			return res, childContextError(ctx)
+		}
+		return res, childUnavailableOrError(err)
+	}
+	baseInfo, err := h.getChildSession(ctx, req.Dir, req.SessionID)
+	if err != nil {
+		if ctx.Err() != nil {
+			return res, childContextError(ctx)
+		}
+		return res, childUnavailableOrError(err)
+	}
+	baseline := newContinueBaseline(before, baseInfo)
+
+	escaped := url.PathEscape(req.SessionID)
+	if _, err := h.api(ctx, req.Dir, "post", "/api/session/"+escaped+"/prompt", map[string]string{"text": req.Prompt}); err != nil {
+		if ctx.Err() != nil {
+			h.interrupt(req.SessionID, req.Dir)
+			return res, childContextError(ctx)
+		}
+		if isSessionUnavailableError(err) {
+			return res, fmt.Errorf("%w: child session is no longer available", engine.ErrSessionUnavailable)
+		}
+		return res, err
+	}
+
+	final, err := h.waitForContinuedChild(ctx, req.Dir, req.SessionID, baseline)
+	if err != nil {
+		if ctx.Err() != nil {
+			h.interrupt(req.SessionID, req.Dir)
+			return res, childContextError(ctx)
+		}
+		return res, childUnavailableOrError(err)
+	}
+
+	after, err := h.listMessages(ctx, req.Dir, req.SessionID)
+	if err != nil {
+		if ctx.Err() != nil {
+			return res, childContextError(ctx)
+		}
+		return res, childUnavailableOrError(err)
+	}
+	newMsgs := newMessagesSince(before, after)
+
+	var transcript bytes.Buffer
+	var texts []string
+	toolErrors := 0
+	var idleOutcome, idleErrMsg string
+	for _, m := range newMsgs {
+		line, err := json.Marshal(m)
+		if err == nil {
+			transcript.Write(line)
+			transcript.WriteByte('\n')
+		}
+		if m.Type == "idle" {
+			if m.Outcome != "" {
+				idleOutcome = m.Outcome
+			}
+			if m.Error != nil && m.Error.Message != "" {
+				idleErrMsg = m.Error.Message
+			}
+			continue
+		}
+		if m.Type != "assistant" {
+			continue
+		}
+		for _, c := range m.Content {
+			switch c.Type {
+			case "text":
+				if c.Text != "" {
+					texts = append(texts, c.Text)
+				}
+			case "tool":
+				if c.State.Status == "error" {
+					toolErrors++
+				}
+			}
+		}
+	}
+	res.SessionID = req.SessionID
+	res.Raw = transcript.Bytes()
+	res.Output = strings.TrimSpace(strings.Join(texts, "\n"))
+	res.ToolErrors = toolErrors
+
+	outcome := final.Outcome
+	if outcome == "" {
+		outcome = idleOutcome
+	}
+	log.Debug("child session continued",
+		slog.String("session_id", req.SessionID),
+		slog.String("outcome", outcome),
+		slog.Int("tool_errors", toolErrors),
+		slog.Int("baseline_messages", len(before)),
+		slog.Int("new_messages", len(newMsgs)),
+		slog.Int("output_bytes", len(res.Output)),
+		slog.Int("raw_bytes", len(res.Raw)),
+		slog.Int64("duration_ms", time.Since(start).Milliseconds()),
+	)
+	if outcome != "" && outcome != "succeeded" {
+		if idleErrMsg != "" {
+			return res, fmt.Errorf("opencode child session ended with outcome %q: %s", outcome, idleErrMsg)
+		}
+		return res, fmt.Errorf("opencode child session ended with outcome %q", outcome)
+	}
+	res.ExitCode = 0
+	return res, nil
+}
+
+func validChildSessionToken(id string) bool {
+	if id == "" || len(id) > 256 || id == "." || id == ".." || strings.Contains(id, "..") {
+		return false
+	}
+	for _, r := range id {
+		if r <= 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f) || r == '/' || r == '\\' ||
+			r == '\u2028' || r == '\u2029' {
+			return false
+		}
+	}
+	return true
+}
+
+func newMessagesSince(before, after []childMessage) []childMessage {
+	seen := make(map[string]bool, len(before))
+	for _, m := range before {
+		if m.ID != "" {
+			seen[m.ID] = true
+		}
+	}
+	out := make([]childMessage, 0, len(after))
+	for i, m := range after {
+		if m.ID != "" {
+			if !seen[m.ID] {
+				out = append(out, m)
+			}
+			continue
+		}
+		if i >= len(before) {
+			out = append(out, m)
+		}
+	}
+	return out
+}
+
+func isSessionUnavailableError(err error) bool {
+	var apiErr *childAPIError
+	if errors.As(err, &apiErr) && apiErr.unavailable {
+		return true
+	}
+	return errors.Is(err, engine.ErrSessionUnavailable)
+}
+
+func childUnavailableOrError(err error) error {
+	if isSessionUnavailableError(err) {
+		return fmt.Errorf("%w: child session is no longer available", engine.ErrSessionUnavailable)
+	}
+	return err
+}
+
 func (h *ChildHarness) pollInterval() time.Duration {
 	if h.PollInterval > 0 {
 		return h.PollInterval
@@ -326,6 +502,141 @@ func (h *ChildHarness) getChildSession(ctx context.Context, dir, sessionID strin
 		return childSessionInfo{}, fmt.Errorf("decode child session result: %w", err)
 	}
 	return info, nil
+}
+
+// continueBaseline snapshots the session state before a revision prompt. The
+// OpenCode session's outcome field still reflects the previous turn right
+// after POST /prompt, so Continue must wait for evidence of the new turn
+// completing (a new idle message, newer busy/idle timestamps, or a new
+// assistant message on servers that expose neither).
+type continueBaseline struct {
+	messageIDs  map[string]bool
+	lastCreated int64
+	idleTime    int64
+	outcome     string
+}
+
+func newContinueBaseline(messages []childMessage, info childSessionInfo) continueBaseline {
+	b := continueBaseline{
+		messageIDs: make(map[string]bool, len(messages)),
+		idleTime:   info.Time.Idle,
+		outcome:    info.Outcome,
+	}
+	for _, m := range messages {
+		if m.ID != "" {
+			b.messageIDs[m.ID] = true
+		}
+		if m.Time.Created > b.lastCreated {
+			b.lastCreated = m.Time.Created
+		}
+	}
+	return b
+}
+
+func isNewIdleMessage(idle childMessage, baseline continueBaseline) bool {
+	if idle.Type != "" && idle.Type != "idle" {
+		return false
+	}
+	if idle.ID != "" {
+		return !baseline.messageIDs[idle.ID]
+	}
+	return idle.Time.Created > baseline.lastCreated
+}
+
+func hasNewAssistantMessage(messages []childMessage, baseline continueBaseline) bool {
+	for _, m := range messages {
+		if m.Type != "assistant" {
+			continue
+		}
+		if m.ID != "" {
+			if !baseline.messageIDs[m.ID] {
+				return true
+			}
+			continue
+		}
+		if m.Time.Created > baseline.lastCreated {
+			return true
+		}
+	}
+	return false
+}
+
+func childTurnCompleted(info childSessionInfo, baseline continueBaseline) bool {
+	if info.Time.Idle <= 0 || info.Time.Busy <= 0 || info.Time.Idle < info.Time.Busy {
+		return false
+	}
+	return info.Time.Idle > baseline.idleTime ||
+		info.Outcome != baseline.outcome
+}
+
+// waitForContinuedChild polls until the revision turn launched by Continue
+// completes, ignoring a stale session outcome left over from the previous
+// turn. The new idle message is authoritative; newer busy/idle timestamps are
+// used as a fallback and, for servers that expose neither, a new assistant
+// message must be present before accepting the outcome.
+func (h *ChildHarness) waitForContinuedChild(ctx context.Context, dir, sessionID string, baseline continueBaseline) (childSessionInfo, error) {
+	log := logging.FromContext(ctx).With(
+		slog.String("component", "harness.opencode.child"),
+		slog.String("session_id", sessionID),
+	)
+	interval := h.pollInterval()
+	maxInterval := h.maxPollInterval()
+	if maxInterval < interval {
+		maxInterval = interval
+	}
+
+	for {
+		info, err := h.getChildSession(ctx, dir, sessionID)
+		if err == nil {
+			idle, idleErr := h.latestIdleMessage(ctx, dir, sessionID)
+			if idleErr == nil {
+				if idle.Outcome != "" && isNewIdleMessage(idle, baseline) {
+					info.Outcome = idle.Outcome
+					return info, nil
+				}
+			} else if ctx.Err() == nil {
+				if isPermanentChildAPIError(idleErr) && isSessionUnavailableError(idleErr) {
+					return childSessionInfo{}, idleErr
+				}
+				log.Warn("child session idle probe failed; retrying",
+					slog.String("error", engine.ErrorForLog(idleErr)),
+					slog.Int64("retry_in_ms", interval.Milliseconds()),
+				)
+			}
+
+			if info.Outcome != "" && childTurnCompleted(info, baseline) {
+				return info, nil
+			}
+
+			if info.Outcome != "" &&
+				info.Time.Idle == 0 &&
+				info.Time.Busy == 0 {
+				after, afterErr := h.listMessages(ctx, dir, sessionID)
+				if afterErr == nil && hasNewAssistantMessage(after, baseline) {
+					return info, nil
+				}
+				if afterErr != nil && ctx.Err() == nil && isPermanentChildAPIError(afterErr) {
+					return childSessionInfo{}, afterErr
+				}
+			}
+		} else if ctx.Err() == nil {
+			if isPermanentChildAPIError(err) {
+				return childSessionInfo{}, err
+			}
+			log.Warn("child session poll failed; retrying",
+				slog.String("error", engine.ErrorForLog(err)),
+				slog.Int64("retry_in_ms", interval.Milliseconds()),
+			)
+		}
+
+		if err := sleepWithContext(ctx, interval); err != nil {
+			return childSessionInfo{}, err
+		}
+		interval *= 2
+		if interval > maxInterval {
+			interval = maxInterval
+		}
+	}
 }
 
 func (h *ChildHarness) latestIdleMessage(ctx context.Context, dir, sessionID string) (childMessage, error) {
@@ -498,9 +809,10 @@ func (h *ChildHarness) apiRaw(ctx context.Context, dir, method, path string, bod
 			msg += ": " + bodyLine
 		}
 		return nil, &childAPIError{
-			msg:       msg,
-			logMsg:    logMsg,
-			permanent: isPermanentAPIResponse(statusLine, stdout.String()),
+			msg:         msg,
+			logMsg:      logMsg,
+			permanent:   isPermanentAPIResponse(statusLine, stdout.String()),
+			unavailable: isSessionUnavailableResponse(statusLine, stdout.String()),
 		}
 	}
 
@@ -518,6 +830,29 @@ func isPermanentAPIResponse(statusLine, stdout string) bool {
 	if strings.HasPrefix(statusLine, "HTTP 4") &&
 		!strings.HasPrefix(statusLine, "HTTP 408") &&
 		!strings.HasPrefix(statusLine, "HTTP 429") {
+		return true
+	}
+	return false
+}
+
+// isSessionUnavailableResponse detects a missing/removed child session that
+// should trigger the engine's fresh-session fallback.
+func isSessionUnavailableResponse(statusLine, stdout string) bool {
+	if strings.Contains(stdout, "SessionNotFoundError") {
+		return true
+	}
+	lowerOut := strings.ToLower(stdout)
+	if strings.Contains(lowerOut, "session not found") || strings.Contains(lowerOut, "sessionnotfound") {
+		return true
+	}
+	lowerStatus := strings.ToLower(statusLine)
+	if strings.HasPrefix(statusLine, "HTTP 404") || strings.HasPrefix(statusLine, "HTTP 410") {
+		return true
+	}
+	if strings.Contains(lowerStatus, "session not found") || strings.Contains(lowerStatus, "session gone") {
+		return true
+	}
+	if strings.Contains(lowerStatus, "gone") && strings.Contains(lowerStatus, "session") {
 		return true
 	}
 	return false

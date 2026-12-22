@@ -24,8 +24,8 @@ Alurai only makes the flow deterministic; it does not manage agents, models,
 skills, MCP servers, tools, commands, permissions, accounts, or credentials.
 Those are configured in and handled by OpenCode. `alurai install-command` only
 writes the `alurai` OpenCode plugin, which registers the `/run-flow` command and
-its `alurai_run` tool in OpenCode's global or project config. No separate agent
-or command markdown is installed.
+its `alurai_run` and `alurai_respond` tools in OpenCode's global or project
+config. No separate agent or command markdown is installed.
 
 ## What goes where
 
@@ -104,12 +104,14 @@ note).
 `command -v alurai` and `command -v opencode` succeed, so it loads the plugin
 and inherits `PATH` (or start it with `ALURAI_BIN=/absolute/path/to/alurai`).
 
-> **Upgrading the plugin:** `--flow` support lives in the OpenCode plugin, not
-> in OpenCode itself. Upgrade the `alurai` binary first, then reinstall the
-> plugin with `alurai install-command -force` (or `-global -force`) and reload
-> OpenCode. An older installed plugin treats `--flow ...` as literal input and
-> runs the default flow; a new plugin talking to an old binary fails when
-> `-flow` is passed.
+> **Upgrading the plugin:** `--flow` and waiting-human chat handling live in
+> the OpenCode plugin, not in OpenCode itself. Upgrade the `alurai` binary
+> first, then reinstall the plugin with `alurai install-command -force` (or
+> `-global -force`) and reload OpenCode. An older installed plugin treats
+> `--flow ...` as literal input and runs the default flow; a new plugin talking
+> to an old binary fails when `-flow` is passed or when a waiting-human run
+> needs `resume -continue`/`-feedback`. Waiting-human chat replies also require
+> the new `alurai_respond` tool from the reinstalled plugin.
 
 See [Use Alurai in OpenCode chat](04-using-in-opencode.md) for `/run-flow`
 usage and [CLI reference](07-cli-reference.md) for all `install-command` flags.

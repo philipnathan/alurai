@@ -49,6 +49,9 @@ type Step struct {
 	// onFailureNode is the raw YAML value of the optional step-level
 	// on_failure field, retained for strict node validation.
 	onFailureNode *yaml.Node
+	// humanGateNode is the raw YAML value of the optional human_gate field,
+	// retained for strict node validation.
+	humanGateNode *yaml.Node
 	// promptSet/promptFileSet record whether the YAML keys were present, so
 	// explicit empty values and mutually exclusive fields are diagnosed.
 	promptSet     bool
@@ -62,6 +65,9 @@ type Step struct {
 	// failure is the compiled explicit step-level failure policy, populated
 	// only after Validate succeeds (nil means inherit flow-level or default).
 	failure *FailurePolicy
+	// humanGate is the compiled human gate, populated only after Validate
+	// succeeds. It stays nil for steps without human_gate.
+	humanGate *HumanGate
 }
 
 // OutputSchema returns the compiled output schema for the step, or nil when
@@ -104,6 +110,7 @@ type TemplateData struct {
 	Steps   map[string]StepOutput
 	Loop    LoopContext
 	Failure FailureContext
+	Human   HumanContext
 
 	projectRoot string
 	fileAccess  bool
@@ -129,6 +136,14 @@ func NewTemplateDataWithLoop(projectRoot, input string, steps map[string]StepOut
 // failure contexts. The loop Outcome map is normalized to a non-nil empty
 // object and copied so later caller mutation cannot change the rendered data.
 func NewTemplateDataWithContext(projectRoot, input string, steps map[string]StepOutput, loop LoopContext, failure FailureContext) TemplateData {
+	return NewTemplateDataWithHumanContext(projectRoot, input, steps, loop, failure, HumanContext{})
+}
+
+// NewTemplateDataWithHumanContext builds the template dot with explicit loop,
+// failure, and human revision contexts. The loop Outcome map is normalized to a
+// non-nil empty object and copied so later caller mutation cannot change the
+// rendered data.
+func NewTemplateDataWithHumanContext(projectRoot, input string, steps map[string]StepOutput, loop LoopContext, failure FailureContext, human HumanContext) TemplateData {
 	root := projectRoot
 	if root == "" {
 		root = "."
@@ -146,6 +161,7 @@ func NewTemplateDataWithContext(projectRoot, input string, steps map[string]Step
 		Steps:       steps,
 		Loop:        loop,
 		Failure:     failure,
+		Human:       human,
 		projectRoot: root,
 		fileAccess:  true,
 	}
@@ -170,6 +186,7 @@ type stepYAML struct {
 	Output     yaml.Node `yaml:"output"`
 	Route      yaml.Node `yaml:"route"`
 	OnFailure  yaml.Node `yaml:"on_failure"`
+	HumanGate  yaml.Node `yaml:"human_gate"`
 }
 
 // Parse strictly decodes YAML (unknown fields rejected, single document only),
@@ -224,6 +241,11 @@ func Parse(data []byte) (*Flow, error) {
 			n := rs.OnFailure
 			onFailureNode = &n
 		}
+		var humanGateNode *yaml.Node
+		if rs.HumanGate.Kind != 0 {
+			n := rs.HumanGate
+			humanGateNode = &n
+		}
 		step := Step{
 			ID:            rs.ID,
 			Type:          rs.Type,
@@ -232,6 +254,7 @@ func Parse(data []byte) (*Flow, error) {
 			outputNode:    outputNode,
 			routeNode:     routeNode,
 			onFailureNode: onFailureNode,
+			humanGateNode: humanGateNode,
 		}
 		if rs.Prompt != nil {
 			step.Prompt = *rs.Prompt

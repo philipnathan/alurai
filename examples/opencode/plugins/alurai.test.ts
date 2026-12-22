@@ -88,6 +88,7 @@ type ContextHook = (event: unknown) => void | Promise<void>
 type Harness = {
   command: CommandDef
   tool: ToolDef
+  respondTool: ToolDef
   prompts: PromptPayload[]
   hooks: ContextHook[]
   syntheticCalls: () => number
@@ -167,6 +168,47 @@ function failureReport(options: {
   return `${lines.join("\n")}\n`
 }
 
+function waitingReport(options: {
+  runId?: string
+  flow?: string
+  steps?: string
+  gateStep?: string
+  gateRound?: number
+  gateQuestion?: string
+  output?: string
+  artifacts?: string
+  includeState?: boolean
+} = {}): string {
+  const runId = options.runId ?? "20261222T010203Z-wa000001"
+  const flow = options.flow ?? "qa-waiting-gate"
+  const steps = options.steps ?? "design=succeeded"
+  const artifacts = options.artifacts ?? "core-only"
+  const gateStep = options.gateStep ?? "design"
+  const gateRound = options.gateRound ?? 1
+  const gateQuestion =
+    options.gateQuestion ?? 'Approve design?\nBalas "lanjutkan" ✅'
+  const output = options.output ?? MARKDOWN_OUTPUT
+  const lines = [
+    "status: waiting_human",
+    `run_id: ${runId}`,
+    `flow: ${flow}`,
+    `steps: ${steps}`,
+  ]
+  if (options.includeState !== false) {
+    lines.push(`state: .alurai/runs/${runId}/`)
+  }
+  lines.push(
+    `artifacts: ${artifacts}`,
+    `gate_step: ${gateStep}`,
+    `gate_round: ${gateRound}`,
+    `gate_question: ${JSON.stringify(gateQuestion)}`,
+    "output:",
+    output,
+    "",
+  )
+  return lines.join("\n")
+}
+
 let tempDir = ""
 let fakeBin = ""
 let defaultReportFile = ""
@@ -198,8 +240,20 @@ beforeAll(() => {
       '  for arg in "$@"; do printf \' [%s]\' "$arg" >> "$FAKE_ARGV_FILE"; done',
       "fi",
       'if [ "$1" = "resume" ] && [ "$2" = "-check" ]; then',
-      '  if [ -n "$FAKE_RESUME_CHECK_FILE" ]; then cat "$FAKE_RESUME_CHECK_FILE"; fi',
-      '  exit "${FAKE_RESUME_CHECK_EXIT:-0}"',
+      '  check_file="${FAKE_RESUME_CHECK_FILE:-}"',
+      '  check_exit="${FAKE_RESUME_CHECK_EXIT:-0}"',
+      '  if [ -n "$FAKE_RESUME_CHECK_EXPLICIT_FILE" ]; then',
+      "    has_parent=0",
+      '    for arg in "$@"; do',
+      '      if [ "$arg" = "-parent-session" ]; then has_parent=1; fi',
+      "    done",
+      '    if [ "$has_parent" = "0" ]; then',
+      '      check_file="$FAKE_RESUME_CHECK_EXPLICIT_FILE"',
+      '      check_exit="${FAKE_RESUME_CHECK_EXPLICIT_EXIT:-0}"',
+      "    fi",
+      "  fi",
+      '  if [ -n "$check_file" ]; then cat "$check_file"; fi',
+      '  exit "$check_exit"',
       "fi",
       'if [ -n "$FAKE_SPAWN_COUNT_FILE" ]; then',
       "  n=0",
@@ -296,6 +350,7 @@ async function createHarness(options?: {
 }): Promise<Harness> {
   let command: CommandDef | undefined
   let tool: ToolDef | undefined
+  let respondTool: ToolDef | undefined
   const prompts: PromptPayload[] = []
   let promptCounter = 0
   let syntheticCalls = 0
@@ -350,18 +405,26 @@ async function createHarness(options?: {
     },
     tool: {
       transform: async (fn: (editor: { add: (def: ToolDef) => void }) => void) =>
-        fn({ add: (def: ToolDef) => (tool = def) }),
+        fn({
+          add: (def: ToolDef) => {
+            if (def.name === "alurai_respond") respondTool = def;
+            else tool = def;
+          },
+        }),
     },
     session,
   }
 
   await plugin.setup(ctx)
-  if (!command || !tool) throw new Error("plugin did not register command and tool")
+  if (!command || !tool || !respondTool) {
+    throw new Error("plugin did not register command and tools")
+  }
   const read = (path: string) =>
     existsSync(path) ? readFileSync(path, "utf8") : ""
   return {
     command,
     tool,
+    respondTool,
     prompts,
     hooks,
     syntheticCalls: () => syntheticCalls,
@@ -2693,5 +2756,710 @@ describe("new report format with state and core-only artifacts", () => {
     })
     expect(formatted).not.toContain("SENTINEL_ERROR_QA_RESUME")
     expect(formatted).toContain("- **Error:** step execution failed")
+  })
+})
+
+describe("human verification gate report, context hook, and alurai_respond", () => {
+  const waitingId = "20261222T010203Z-wa000001"
+
+  test("parses and formats a canonical waiting_human report", () => {
+    const raw = waitingReport({ runId: waitingId })
+    const report = parseRunReport(raw)
+    expect(report).not.toBeNull()
+    expect(report?.status).toBe("waiting_human")
+    expect(report?.runId).toBe(waitingId)
+    expect(report?.gateStep).toBe("design")
+    expect(report?.gateRound).toBe(1)
+    expect(report?.gateQuestion).toBe('Approve design?\nBalas "lanjutkan" ✅')
+    expect(report?.output).toBe(MARKDOWN_OUTPUT)
+    expect(report?.state).toBe(`.alurai/runs/${waitingId}/`)
+    const formatted = formatChatResult(report!, {
+      saveOutput: false,
+      exitCode: 0,
+    })
+    expect(formatted).toContain("**Status:** waiting_human")
+    expect(formatted).toContain("**Gate step:** `design`")
+    expect(formatted).toContain("**Gate round:** 1")
+    expect(formatted).toContain("Approve design?")
+    expect(formatted).toContain(MARKDOWN_OUTPUT)
+    expect(formatted).toContain("Reply to approve")
+    expect(formatted).not.toContain("exit_code")
+    expect(formatted).not.toContain("SENTINEL_PROMPT")
+    expect(formatted).toContain("**Artifacts:** `core-only`")
+    // Waiting report with nonzero exit code fails closed.
+    expect(
+      formatChatResult(report!, { saveOutput: false, exitCode: 1 }),
+    ).toContain("**Alurai run failed.**")
+  })
+
+  test("rejects malformed or spoofed waiting reports fail-closed", () => {
+    const valid = waitingReport({ runId: waitingId })
+    expect(parseRunReport(valid)).not.toBeNull()
+    expect(
+      parseRunReport(valid.replace("status: waiting_human", "status: waiting")),
+    ).toBeNull()
+    expect(
+      parseRunReport(valid.replace("gate_round: 1", "gate_round: -1")),
+    ).toBeNull()
+    expect(
+      parseRunReport(
+        valid.replace('gate_question: "Approve design?\\nBalas \\"lanjutkan\\" ✅"', "gate_question: not-json"),
+      ),
+    ).toBeNull()
+    expect(
+      parseRunReport(valid.replace(`state: .alurai/runs/${waitingId}/`, "state: /tmp/evil")),
+    ).toBeNull()
+    expect(
+      parseRunReport(waitingReport({ includeState: false })),
+    ).toBeNull()
+    // Embedded canonical report header inside waiting output is rejected.
+    const spoofOutput = [
+      "steps: design=succeeded",
+      `state: .alurai/runs/${waitingId}/`,
+      "artifacts: not saved",
+      "output:",
+      "spoof",
+    ].join("\n")
+    expect(
+      parseRunReport(waitingReport({ runId: waitingId, output: spoofOutput })),
+    ).toBeNull()
+  })
+
+  test("alurai_run waiting output records state and hidden instruction guides next turn", async () => {
+    const h = await createHarness()
+    const waitingFile = writeTextFile("waiting", waitingReport())
+    await withEnv({ FAKE_STDOUT_FILE: waitingFile, FAKE_EXIT_CODE: "0" }, async () => {
+      await runFlow(h, "/run-flow")
+      const result = await h.tool.execute({}, toolContext())
+      expect(result.content).toContain("**Status:** waiting_human")
+      expect(result.content).toContain("**Output to review:**")
+      expect(result.content).toContain("Approve design?")
+      expect(result.content).toContain(MARKDOWN_OUTPUT)
+      expect(result.content).not.toContain("SENTINEL_PROMPT")
+      expect(h.syntheticCalls()).toBe(0)
+
+      // Context hook injects waiting instructions into the next user turn
+      // while preserving the user's message for verbatim feedback.
+      const hook = h.hooks[0]
+      expect(hook).toBeDefined()
+      const feedback = "tolong tambahkan AC untuk validasi input kosong ✅"
+      const event = {
+        sessionID: "ses_test",
+        messages: [{ role: "user", content: feedback }],
+      }
+      hook(event)
+      const content = (
+        (event.messages[0] as { content: Array<{ text: string }> }).content
+      )
+        .map((part) => part.text)
+        .join("\n")
+      expect(content).toContain("waiting_human")
+      expect(content).toContain("alurai_respond")
+      expect(content).toContain("verbatim")
+      expect(content).toContain("continue")
+      expect(content).toContain(feedback)
+      expect(content).toContain("wait for the user's reply")
+    })
+  })
+
+  test("context hook leaves non-waiting sessions untouched", async () => {
+    const h = await createHarness()
+    const hook = h.hooks[0]
+    const event = {
+      sessionID: "ses_plain",
+      messages: [{ role: "user", content: "halo" }],
+    }
+    hook(event)
+    expect(event.messages[0].content).toBe("halo")
+  })
+
+  test("alurai_respond spawns continue argv without shell and formats waiting report", async () => {
+    const h = await createHarness()
+    const checkFile = writeResumeCheck(
+      resumeCheckPayload({
+        selectedRunId: waitingId,
+        candidates: [
+          { run_id: waitingId, status: "waiting_human", parent_session_id: "ses_test" },
+        ],
+      }),
+    )
+    const waitingFile = writeTextFile("respond-waiting", waitingReport({ runId: waitingId }))
+    await withEnv(
+      {
+        FAKE_RESUME_CHECK_FILE: checkFile,
+        FAKE_RESUME_CHECK_EXIT: "0",
+        FAKE_STDOUT_FILE: waitingFile,
+        FAKE_EXIT_CODE: "0",
+      },
+      async () => {
+        const result = await h.respondTool.execute(
+          { action: "continue", ignored: "model-extra" },
+          toolContext("ses_test"),
+        )
+        expect(result.content).toContain("**Status:** waiting_human")
+        expect(result.content).toContain("Approve design?")
+        expect(h.spawnCount()).toBe(1)
+        const lines = h.argv().split("\n")
+        expect(lines[0]).toContain("[resume] [-check] [-dir] [.] [-parent-session] [ses_test]")
+        expect(lines[1]).toBe(
+          `fake-alurai [resume] [${waitingId}] [-continue] [-dir] [.] [-parent-session] [ses_test]`,
+        )
+        expect(lines[1]).not.toContain("model-extra")
+        expect(lines.join("\n")).not.toContain("SENTINEL")
+      },
+    )
+  })
+
+  test("alurai_respond revise passes feedback verbatim and propagates save-output", async () => {
+    const h = await createHarness()
+    const checkFile = writeResumeCheck(
+      resumeCheckPayload({
+        selectedRunId: waitingId,
+        candidates: [
+          { run_id: waitingId, status: "waiting_human", parent_session_id: "ses_test" },
+        ],
+      }),
+    )
+    const waitingFile = writeTextFile("respond-revise", waitingReport({ runId: waitingId, gateRound: 2 }))
+    await withEnv(
+      {
+        FAKE_RESUME_CHECK_FILE: checkFile,
+        FAKE_RESUME_CHECK_EXIT: "0",
+        FAKE_STDOUT_FILE: waitingFile,
+        FAKE_EXIT_CODE: "0",
+      },
+      async () => {
+        // First record a waiting run with --save-output through alurai_run.
+        await runFlow(h, "/run-flow --save-output")
+        const runResult = await h.tool.execute({}, toolContext("ses_test"))
+        expect(runResult.content).toContain("**Status:** waiting_human")
+        const argvPath = tempFile("respond-argv")
+        process.env.FAKE_ARGV_FILE = argvPath
+        const feedback = "tambahkan AC\nvalidasi Unicode ✅ SENTINEL_FEEDBACK_PLUGIN"
+        const result = await h.respondTool.execute(
+          { action: "revise", feedback, run_id: waitingId },
+          toolContext("ses_test"),
+        )
+        expect(result.content).toContain("**Status:** waiting_human")
+        expect(result.content).toContain("**Gate round:** 2")
+        expect(result.content).not.toContain("SENTINEL_FEEDBACK_PLUGIN")
+        const argv = readFileSync(argvPath, "utf8")
+        expect(argv).toContain(`fake-alurai [resume] [${waitingId}] [-feedback] [${feedback}]`)
+        expect(argv).toContain("[-save-output]")
+        expect(argv).toContain("[-dir] [.] [-parent-session] [ses_test]")
+        expect(argv).not.toContain("[-continue]")
+      },
+    )
+  })
+
+  test("alurai_respond rejects invalid input without spawning", async () => {
+    const h = await createHarness()
+    for (const input of [
+      {},
+      { action: "bogus" },
+      { action: "revise" },
+      { action: "revise", feedback: "" },
+      { action: "revise", feedback: "  \n\t " },
+      { action: "continue", run_id: "../bad" },
+    ]) {
+      const result = await h.respondTool.execute(input, toolContext("ses_test"))
+      expect(result.content).toContain("error: alurai_respond failed")
+    }
+    expect(h.spawnCount()).toBe(0)
+    expect(h.argv()).toBe("")
+  })
+
+  test("alurai_respond ambiguity lists safe candidates and refuses to guess", async () => {
+    const h = await createHarness()
+    const checkFile = writeResumeCheck(
+      resumeCheckPayload({
+        ok: false,
+        reason: "multiple_candidates",
+        candidates: [
+          {
+            run_id: "20261222T010203Z-wa000001",
+            status: "waiting_human",
+            parent_session_id: "ses_test",
+          },
+          {
+            run_id: "20261222T010204Z-wa000002",
+            status: "waiting_human",
+            parent_session_id: "ses_test",
+          },
+        ],
+      }),
+    )
+    await withEnv(
+      { FAKE_RESUME_CHECK_FILE: checkFile, FAKE_RESUME_CHECK_EXIT: "1" },
+      async () => {
+        const result = await h.respondTool.execute(
+          { action: "continue" },
+          toolContext("ses_test"),
+        )
+        expect(result.content).toContain("error: alurai_respond failed")
+        expect(result.content).toContain("resumable runs:")
+        expect(result.content).toContain("20261222T010203Z-wa000001")
+        expect(result.content).toContain("20261222T010204Z-wa000002")
+        expect(result.content).toContain("choose one explicitly")
+        expect(result.content).not.toContain("SENTINEL")
+        expect(h.spawnCount()).toBe(0)
+      },
+    )
+  })
+
+  test("alurai_respond never selects a run owned by another session", async () => {
+    const h = await createHarness()
+    const otherId = "20261222T010203Z-wa000099"
+    const checkFile = writeResumeCheck(
+      resumeCheckPayload({
+        selectedRunId: otherId,
+        candidates: [
+          {
+            run_id: otherId,
+            status: "waiting_human",
+            parent_session_id: "ses_other",
+          },
+        ],
+      }),
+    )
+    await withEnv(
+      { FAKE_RESUME_CHECK_FILE: checkFile, FAKE_RESUME_CHECK_EXIT: "0" },
+      async () => {
+        const result = await h.respondTool.execute(
+          { action: "continue" },
+          toolContext("ses_test"),
+        )
+        expect(result.content).toContain("error: alurai_respond failed")
+        expect(result.content).toContain("owned by this session")
+        expect(h.spawnCount()).toBe(0)
+        // Explicit run-id from another session is also rejected.
+        const explicit = await h.respondTool.execute(
+          { action: "continue", run_id: otherId },
+          toolContext("ses_test"),
+        )
+        expect(explicit.content).toContain("error: alurai_respond failed")
+        expect(h.spawnCount()).toBe(0)
+      },
+    )
+  })
+
+  test("alurai_respond rejects non-waiting candidate status", async () => {
+    const h = await createHarness()
+    const checkFile = writeResumeCheck(
+      resumeCheckPayload({
+        selectedRunId: waitingId,
+        candidates: [
+          { run_id: waitingId, status: "failed", parent_session_id: "ses_test" },
+        ],
+      }),
+    )
+    await withEnv(
+      { FAKE_RESUME_CHECK_FILE: checkFile, FAKE_RESUME_CHECK_EXIT: "0" },
+      async () => {
+        const result = await h.respondTool.execute(
+          { action: "continue" },
+          toolContext("ses_test"),
+        )
+        expect(result.content).toContain("error: alurai_respond failed")
+        expect(h.spawnCount()).toBe(0)
+      },
+    )
+  })
+
+  test("alurai_run waiting injects hidden waiting instruction on the post-tool parent turn", async () => {
+    const h = await createHarness()
+    const waitingFile = writeTextFile("waiting-turn", waitingReport())
+    await withEnv(
+      { FAKE_STDOUT_FILE: waitingFile, FAKE_EXIT_CODE: "0" },
+      async () => {
+        const payload = await runFlow(h, "/run-flow")
+        const result = await h.tool.execute({}, toolContext())
+        expect(result.content).toContain("**Status:** waiting_human")
+        expect(result.content).toContain(MARKDOWN_OUTPUT)
+        const hook = h.hooks[0]
+        expect(hook).toBeDefined()
+        const outgoing = {
+          role: "user",
+          metadata: payload.metadata,
+          content: [{ type: "text", text: payload.text }],
+        }
+        const toolTurn = { role: "tool", content: result.content }
+        const event = {
+          sessionID: "ses_test",
+          messages: [outgoing, toolTurn],
+        }
+        hook(event)
+        const text = (outgoing.content as Array<{ text: string }>)
+          .map((part) => part.text)
+          .join("\n")
+        expect(text).toContain("Call the Alurai tool `alurai_run`")
+        expect(text).toContain("waiting_human")
+        expect(text).toContain(
+          "display the reviewed output and the gate question",
+        )
+        expect(text).toContain("wait for the user's reply")
+        expect(text).toContain(
+          "Do not continue or revise on your own without a user reply",
+        )
+        expect(text).not.toContain("call `alurai_respond`")
+        expect(text).not.toContain("verbatim")
+        expect(text).not.toContain(MARKDOWN_OUTPUT)
+        hook(event)
+        expect((outgoing.content as Array<{ text: string }>)[0].text).toBe(
+          text,
+        )
+
+        // A fresh user reply after the tool turn gets the classification
+        // instruction instead of the display-only post-tool instruction.
+        const reply = { role: "user", content: "lanjutkan" }
+        hook({ sessionID: "ses_test", messages: [outgoing, toolTurn, reply] })
+        const replyText = (reply.content as Array<{ text: string }>)
+          .map((part) => part.text)
+          .join("\n")
+        expect(replyText).toContain("alurai_respond")
+        expect(replyText).toContain('action "continue"')
+        expect(replyText).toContain("verbatim")
+        expect(replyText).toContain("lanjutkan")
+      },
+    )
+  })
+
+  test("post-revision waiting turn does not re-classify the consumed user feedback", async () => {
+    const h = await createHarness()
+    const checkFile = writeResumeCheck(
+      resumeCheckPayload({
+        selectedRunId: waitingId,
+        candidates: [
+          {
+            run_id: waitingId,
+            status: "waiting_human",
+            parent_session_id: "ses_test",
+          },
+        ],
+      }),
+    )
+    const waitingFile = writeTextFile(
+      "post-revision-waiting",
+      waitingReport({ runId: waitingId, gateRound: 2 }),
+    )
+    await withEnv(
+      {
+        FAKE_RESUME_CHECK_FILE: checkFile,
+        FAKE_RESUME_CHECK_EXIT: "0",
+        FAKE_STDOUT_FILE: waitingFile,
+        FAKE_EXIT_CODE: "0",
+      },
+      async () => {
+        await runFlow(h, "/run-flow")
+        const runResult = await h.tool.execute({}, toolContext("ses_test"))
+        expect(runResult.content).toContain("**Status:** waiting_human")
+        const hook = h.hooks[0]
+        const feedback = "tambahkan AC validasi input kosong"
+        const feedbackTurn = { role: "user", content: feedback }
+        hook({ sessionID: "ses_test", messages: [feedbackTurn] })
+        const classified = (
+          feedbackTurn.content as Array<{ text: string }>
+        )[0].text
+        expect(classified).toContain("alurai_respond")
+        expect(classified).toContain('action "revise"')
+        expect(classified).toContain("verbatim")
+        expect(classified).toContain(feedback)
+
+        const respondResult = await h.respondTool.execute(
+          { action: "revise", feedback, run_id: waitingId },
+          toolContext("ses_test"),
+        )
+        expect(respondResult.content).toContain("**Status:** waiting_human")
+        expect(respondResult.content).toContain("**Gate round:** 2")
+
+        const postToolTurn = { role: "user", content: feedback }
+        const assistantCall = { role: "assistant", content: "tool call" }
+        const toolResult = {
+          role: "tool",
+          content: respondResult.content,
+        }
+        const event = {
+          sessionID: "ses_test",
+          messages: [postToolTurn, assistantCall, toolResult],
+        }
+        hook(event)
+        const displayText = (
+          postToolTurn.content as Array<{ text: string }>
+        )[0].text
+        expect(displayText).toContain(
+          "display the reviewed output and the gate question",
+        )
+        expect(displayText).toContain("wait for the user's reply")
+        expect(displayText).not.toContain("call `alurai_respond`")
+        expect(displayText).not.toContain('action "revise"')
+        expect(displayText).not.toContain("verbatim")
+        hook(event)
+        expect((postToolTurn.content as Array<{ text: string }>)[0].text).toBe(
+          displayText,
+        )
+
+        const nextReply = { role: "user", content: "lanjutkan" }
+        hook({
+          sessionID: "ses_test",
+          messages: [postToolTurn, assistantCall, toolResult, nextReply],
+        })
+        const replyText = (nextReply.content as Array<{ text: string }>)
+          .map((part) => part.text)
+          .join("\n")
+        expect(replyText).toContain("alurai_respond")
+        expect(replyText).toContain('action "continue"')
+        expect(replyText).toContain("lanjutkan")
+        expect(replyText).not.toContain(feedback)
+      },
+    )
+  })
+
+  test("alurai_respond selects the only waiting_human run when a failed run shares the session", async () => {
+    const h = await createHarness()
+    const failedId = "20261222T010203Z-fa000001"
+    const checkFile = writeResumeCheck(
+      resumeCheckPayload({
+        ok: false,
+        reason: "multiple_candidates",
+        candidates: [
+          {
+            run_id: failedId,
+            status: "failed",
+            parent_session_id: "ses_test",
+          },
+          {
+            run_id: waitingId,
+            status: "waiting_human",
+            parent_session_id: "ses_test",
+          },
+        ],
+      }),
+    )
+    const explicitCheck = writeResumeCheck(
+      resumeCheckPayload({
+        selectedRunId: waitingId,
+        candidates: [
+          {
+            run_id: waitingId,
+            status: "waiting_human",
+            parent_session_id: "ses_test",
+          },
+        ],
+      }),
+    )
+    const waitingFile = writeTextFile(
+      "respond-failed-and-waiting",
+      waitingReport({ runId: waitingId, gateRound: 2 }),
+    )
+    await withEnv(
+      {
+        FAKE_RESUME_CHECK_FILE: checkFile,
+        FAKE_RESUME_CHECK_EXIT: "1",
+        FAKE_RESUME_CHECK_EXPLICIT_FILE: explicitCheck,
+        FAKE_RESUME_CHECK_EXPLICIT_EXIT: "0",
+        FAKE_STDOUT_FILE: waitingFile,
+        FAKE_EXIT_CODE: "0",
+      },
+      async () => {
+        const result = await h.respondTool.execute(
+          { action: "continue" },
+          toolContext("ses_test"),
+        )
+        expect(result.content).toContain("**Status:** waiting_human")
+        expect(result.content).toContain("**Gate round:** 2")
+        expect(result.content).not.toContain(failedId)
+        expect(h.spawnCount()).toBe(1)
+        const lines = h.argv().split("\n")
+        expect(lines[0]).toContain(
+          "[resume] [-check] [-dir] [.] [-parent-session] [ses_test]",
+        )
+        expect(lines[1]).toBe(
+          `fake-alurai [resume] [-check] [-dir] [.] [${waitingId}]`,
+        )
+        expect(lines[2]).toBe(
+          `fake-alurai [resume] [${waitingId}] [-continue] [-dir] [.] [-parent-session] [ses_test]`,
+        )
+        expect(lines.join("\n")).not.toContain(failedId)
+      },
+    )
+  })
+
+  test("/run-flow --resume continues a waiting_human run deterministically", async () => {
+    for (const typed of ["/run-flow --resume", `/run-flow --resume=${waitingId}`]) {
+      const h = await createHarness()
+      const checkFile = writeResumeCheck(
+        resumeCheckPayload({
+          selectedRunId: waitingId,
+          candidates: [
+            {
+              run_id: waitingId,
+              status: "waiting_human",
+              parent_session_id: "ses_test",
+            },
+          ],
+        }),
+      )
+      const waitingFile = writeTextFile(
+        "resume-waiting",
+        waitingReport({ runId: waitingId }),
+      )
+      await withEnv(
+        {
+          FAKE_RESUME_CHECK_FILE: checkFile,
+          FAKE_RESUME_CHECK_EXIT: "0",
+          FAKE_STDOUT_FILE: waitingFile,
+          FAKE_EXIT_CODE: "0",
+        },
+        async () => {
+          const payload = await runFlow(h, typed)
+          const result = await h.tool.execute({}, toolContext())
+          expect(result.content).toContain("**Status:** waiting_human")
+          expect(result.content).toContain("Approve design?")
+          expect(result.content).toContain(MARKDOWN_OUTPUT)
+          expect(result.content).not.toContain("**Alurai run failed.**")
+          expect(h.spawnCount()).toBe(1)
+          const lines = h.argv().split("\n")
+          expect(lines[0]).toContain("[resume] [-check] [-dir] [.]")
+          expect(lines[1]).toContain("[resume]")
+          expect(lines[1]).toContain("[-parent-session] [ses_test]")
+          expect(lines[1]).toContain("[-continue]")
+          expect(lines[1]).not.toContain("[-feedback]")
+          if (typed.includes("=")) {
+            expect(lines[1]).toContain(`[${waitingId}]`)
+          }
+          const hook = h.hooks[0]
+          const outgoing = {
+            role: "user",
+            metadata: payload.metadata,
+            content: [{ type: "text", text: payload.text }],
+          }
+          hook({ sessionID: "ses_test", messages: [outgoing] })
+          const text = (outgoing.content as Array<{ text: string }>)[0].text
+          expect(text).toContain(
+            "display the reviewed output and the gate question",
+          )
+          expect(text).toContain("wait for the user's reply")
+        },
+      )
+    }
+  })
+
+  test("ambiguity on waiting_human candidates lists working explicit paths without spawning", async () => {
+    const h = await createHarness()
+    const idA = "20261222T010203Z-wa000001"
+    const idB = "20261222T010204Z-wa000002"
+    const checkFile = writeResumeCheck(
+      resumeCheckPayload({
+        ok: false,
+        reason: "multiple_candidates",
+        candidates: [
+          {
+            run_id: idA,
+            status: "waiting_human",
+            parent_session_id: "ses_test",
+          },
+          {
+            run_id: idB,
+            status: "waiting_human",
+            parent_session_id: "ses_test",
+          },
+        ],
+      }),
+    )
+    await withEnv(
+      { FAKE_RESUME_CHECK_FILE: checkFile, FAKE_RESUME_CHECK_EXIT: "1" },
+      async () => {
+        const result = await h.respondTool.execute(
+          { action: "continue" },
+          toolContext("ses_test"),
+        )
+        expect(result.content).toContain("error: alurai_respond failed")
+        expect(result.content).toContain(idA)
+        expect(result.content).toContain(idB)
+        expect(result.content).toContain("choose one explicitly")
+        expect(result.content).toContain("alurai_respond")
+        expect(result.content).toContain("run_id")
+        expect(result.content).toContain("alurai resume <run-id> -continue")
+        expect(result.content).toContain("-feedback")
+        expect(result.content).not.toContain("SENTINEL")
+        expect(h.spawnCount()).toBe(0)
+        expect(h.argv()).toContain("[resume] [-check]")
+        expect(h.argv()).not.toContain("[-continue]")
+
+        await expect(
+          h.command.execute({
+            sessionID: "ses_test",
+            prompt: { text: "/run-flow --resume" },
+            delivery: "immediate",
+          }),
+        ).rejects.toThrow(/choose one explicitly/)
+        expect(h.prompts).toHaveLength(0)
+        expect(h.spawnCount()).toBe(0)
+      },
+    )
+  })
+
+  test("alurai_respond resolves an explicit run_id when auto-check reports multiple waiting candidates", async () => {
+    const h = await createHarness()
+    const idA = "20261222T010203Z-wa000001"
+    const idB = "20261222T010204Z-wa000002"
+    const autoCheck = writeResumeCheck(
+      resumeCheckPayload({
+        ok: false,
+        reason: "multiple_candidates",
+        candidates: [
+          {
+            run_id: idA,
+            status: "waiting_human",
+            parent_session_id: "ses_test",
+          },
+          {
+            run_id: idB,
+            status: "waiting_human",
+            parent_session_id: "ses_test",
+          },
+        ],
+      }),
+    )
+    const explicitCheck = writeResumeCheck(
+      resumeCheckPayload({
+        selectedRunId: idA,
+        candidates: [
+          {
+            run_id: idA,
+            status: "waiting_human",
+            parent_session_id: "ses_test",
+          },
+        ],
+      }),
+    )
+    const waitingFile = writeTextFile(
+      "respond-explicit",
+      waitingReport({ runId: idA, gateRound: 2 }),
+    )
+    await withEnv(
+      {
+        FAKE_RESUME_CHECK_FILE: autoCheck,
+        FAKE_RESUME_CHECK_EXIT: "1",
+        FAKE_RESUME_CHECK_EXPLICIT_FILE: explicitCheck,
+        FAKE_RESUME_CHECK_EXPLICIT_EXIT: "0",
+        FAKE_STDOUT_FILE: waitingFile,
+        FAKE_EXIT_CODE: "0",
+      },
+      async () => {
+        const result = await h.respondTool.execute(
+          { action: "continue", run_id: idA },
+          toolContext("ses_test"),
+        )
+        expect(result.content).toContain("**Status:** waiting_human")
+        expect(result.content).toContain("**Gate round:** 2")
+        expect(result.content).not.toContain(idB)
+        expect(h.spawnCount()).toBe(1)
+        const lines = h.argv().split("\n")
+        expect(lines[0]).toContain(`[resume] [-check] [-dir] [.] [${idA}]`)
+        expect(lines[1]).toContain(`[resume] [${idA}] [-continue]`)
+        expect(lines[1]).not.toContain(idB)
+      },
+    )
   })
 })

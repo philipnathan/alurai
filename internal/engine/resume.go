@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"reflect"
 	"regexp"
+	"strings"
 	"time"
 
 	"alurai/internal/flow"
@@ -20,6 +21,60 @@ var runIDPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)
 // ValidRunID reports whether runID is a safe single-component run identifier.
 func ValidRunID(runID string) bool {
 	return runIDPattern.MatchString(runID)
+}
+
+// validSessionToken reports whether id is safe to persist and use in session
+// URLs: non-empty, bounded, without whitespace/control characters, path
+// separators, or "..".
+func validSessionToken(id string) bool {
+	if id == "" || len(id) > 256 || id == "." || id == ".." || strings.Contains(id, "..") {
+		return false
+	}
+	for _, r := range id {
+		if r <= 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f) || r == '/' || r == '\\' ||
+			r == '\u2028' || r == '\u2029' {
+			return false
+		}
+		if (r >= '\u202a' && r <= '\u202e') || (r >= '\u2066' && r <= '\u2069') {
+			return false
+		}
+	}
+	return true
+}
+
+func validateHumanAction(state ResumeState, action HumanAction, feedback string) error {
+	waiting := state.Next.Kind == "human_gate"
+	switch action {
+	case "":
+		if waiting {
+			return fmt.Errorf("%w: run is waiting_human; pass continue or feedback", ErrInvalidHumanAction)
+		}
+		if feedback != "" {
+			return fmt.Errorf("%w: feedback requires the feedback action", ErrInvalidHumanAction)
+		}
+		return nil
+	case HumanActionContinue:
+		if !waiting {
+			return fmt.Errorf("%w: continue is only valid for a waiting_human run", ErrInvalidHumanAction)
+		}
+		if feedback != "" {
+			return fmt.Errorf("%w: continue does not accept feedback", ErrInvalidHumanAction)
+		}
+		return nil
+	case HumanActionFeedback:
+		if !waiting {
+			return fmt.Errorf("%w: feedback is only valid for a waiting_human run", ErrInvalidHumanAction)
+		}
+		if strings.TrimSpace(feedback) == "" {
+			return fmt.Errorf("%w: feedback must not be empty or whitespace-only", ErrInvalidHumanAction)
+		}
+		if len(feedback) > MaxFeedbackBytes {
+			return fmt.Errorf("%w: feedback exceeds %d bytes", ErrInvalidHumanAction, MaxFeedbackBytes)
+		}
+		return nil
+	default:
+		return fmt.Errorf("%w: unknown action %q", ErrInvalidHumanAction, action)
+	}
 }
 
 // SelectionResult is the deterministic outcome of the 0/1/>1 candidate rule.
@@ -201,14 +256,90 @@ func validateResumeState(f *flow.Flow, snap RunSnapshot, read func(OutputRef) ([
 			return result, fmt.Errorf("invalid resume state: failure context references unknown step %q", state.Failure.Step)
 		}
 	}
+	if state.Human.Round < 0 {
+		return result, errors.New("invalid resume state: human context has a negative round")
+	}
+	if state.HumanPreviousOutput != nil {
+		prev := *state.HumanPreviousOutput
+		idx, ok := stepIndex[prev.StepID]
+		if !ok {
+			return result, fmt.Errorf("invalid resume state: previous human output references unknown step %q", prev.StepID)
+		}
+		if state.Human.Round < 1 {
+			return result, errors.New("invalid resume state: previous human output requires a revision round")
+		}
+		if prev.Attempt < 1 || !successAttempts[prev.StepID][prev.Attempt] {
+			return result, fmt.Errorf("invalid resume state: previous human output for step %q does not reference a successful attempt", prev.StepID)
+		}
+		_, wantFile, _, _ := ArtifactFilesForAttempt(idx+1, prev.StepID, prev.Attempt)
+		if prev.File != wantFile {
+			return result, fmt.Errorf("invalid resume state: previous human output file name does not match expected pattern for step %q", prev.StepID)
+		}
+		if prev.Size < 0 {
+			return result, fmt.Errorf("invalid resume state: previous human output size is invalid for step %q", prev.StepID)
+		}
+		data, err := read(OutputRef{Attempt: prev.Attempt, File: prev.File, SHA256: prev.SHA256, Size: prev.Size})
+		if err != nil {
+			return result, fmt.Errorf("cannot restore previous human output for step %q: %w", prev.StepID, err)
+		}
+		if int64(len(data)) != prev.Size {
+			return result, fmt.Errorf("previous human output %s for step %q does not match recorded state", prev.File, prev.StepID)
+		}
+		sum := sha256.Sum256(data)
+		if hex.EncodeToString(sum[:]) != prev.SHA256 {
+			return result, fmt.Errorf("previous human output %s for step %q does not match recorded state", prev.File, prev.StepID)
+		}
+		state.Human.PreviousOutput = string(data)
+	}
+	if snap.Status == StatusWaitingHuman && state.Next.Kind != "human_gate" {
+		return result, errors.New("invalid resume state: waiting_human run has no human_gate cursor")
+	}
 
 	switch state.Next.Kind {
 	case "step":
 		if _, ok := stepIndex[state.Next.StepID]; !ok {
 			return result, fmt.Errorf("invalid resume state: next step %q is unknown", state.Next.StepID)
 		}
+		if state.HumanGate != nil {
+			return result, errors.New("invalid resume state: human gate state present outside a human_gate cursor")
+		}
 	case "complete":
+		if state.HumanGate != nil {
+			return result, errors.New("invalid resume state: human gate state present outside a human_gate cursor")
+		}
+	case "human_gate":
+		idx, ok := stepIndex[state.Next.StepID]
+		if !ok {
+			return result, fmt.Errorf("invalid resume state: next gate step %q is unknown", state.Next.StepID)
+		}
+		step := f.Steps[idx]
+		gate, hasGate := step.HumanGate()
+		if !hasGate {
+			return result, fmt.Errorf("invalid resume state: step %q has no human_gate", state.Next.StepID)
+		}
+		hg := state.HumanGate
+		if hg == nil {
+			return result, errors.New("invalid resume state: human_gate cursor has no gate state")
+		}
+		if hg.StepID != state.Next.StepID {
+			return result, fmt.Errorf("invalid resume state: human gate step %q does not match next step %q", hg.StepID, state.Next.StepID)
+		}
+		if hg.Question != gate.Question {
+			return result, errors.New("invalid resume state: human gate question does not match the flow snapshot")
+		}
+		if hg.Round < 0 {
+			return result, errors.New("invalid resume state: human gate has a negative round")
+		}
+		if hg.SessionID != "" && !validSessionToken(hg.SessionID) {
+			return result, errors.New("invalid resume state: human gate session id is not a safe token")
+		}
+		if _, ok := state.StepOutputs[state.Next.StepID]; !ok {
+			return result, fmt.Errorf("invalid resume state: human gate step %q has no recorded output", state.Next.StepID)
+		}
 	case "route_limit", "failure_limit":
+		if state.HumanGate != nil {
+			return result, errors.New("invalid resume state: human gate state present outside a human_gate cursor")
+		}
 		if _, ok := stepIndex[state.Next.StepID]; !ok {
 			return result, fmt.Errorf("invalid resume state: next limit step %q is unknown", state.Next.StepID)
 		}
@@ -365,10 +496,14 @@ func (r *Runner) Resume(ctx context.Context, opts ResumeOptions) (RunResult, err
 	if snap.Status == StatusSucceeded {
 		return result, fmt.Errorf("run %q has already succeeded; start a new run instead", opts.RunID)
 	}
-	if snap.Status != StatusRunning && snap.Status != StatusInterrupted && snap.Status != StatusFailed {
+	if !resumableSnapshotStatus(snap.Status) {
 		return result, fmt.Errorf("run %q has unsupported status %q", opts.RunID, snap.Status)
 	}
-	if _, _, _, err := preflightResume(r.store, opts.RunID, opts.Dir, snap); err != nil {
+	_, _, preflight, err := preflightResume(r.store, opts.RunID, opts.Dir, snap)
+	if err != nil {
+		return result, err
+	}
+	if err := validateHumanAction(preflight.state, opts.HumanAction, opts.Feedback); err != nil {
 		return result, err
 	}
 
@@ -385,11 +520,14 @@ func (r *Runner) Resume(ctx context.Context, opts ResumeOptions) (RunResult, err
 	if snap.Status == StatusSucceeded {
 		return result, fmt.Errorf("run %q has already succeeded; start a new run instead", opts.RunID)
 	}
-	if snap.Status != StatusRunning && snap.Status != StatusInterrupted && snap.Status != StatusFailed {
+	if !resumableSnapshotStatus(snap.Status) {
 		return result, fmt.Errorf("run %q has unsupported status %q", opts.RunID, snap.Status)
 	}
 	snap, f, validated, err := preflightResume(r.store, opts.RunID, opts.Dir, snap)
 	if err != nil {
+		return result, err
+	}
+	if err := validateHumanAction(validated.state, opts.HumanAction, opts.Feedback); err != nil {
 		return result, err
 	}
 
@@ -443,6 +581,9 @@ func (r *Runner) Resume(ctx context.Context, opts ResumeOptions) (RunResult, err
 		stepIndexByID: buildStepIndex(f),
 		lastOutput:    lastOutputFrom(validated.outputs, state),
 		startedAt:     started,
+		parentSession: opts.ParentSessionID,
+		humanAction:   opts.HumanAction,
+		feedback:      opts.Feedback,
 		result: RunResult{
 			RunID:      opts.RunID,
 			FlowName:   f.Name,
@@ -476,6 +617,15 @@ func lastOutputFrom(outputs map[string]flow.StepOutput, state ResumeState) strin
 	return outputs[state.LastOutputStep].Output
 }
 
+func resumableSnapshotStatus(status RunStatus) bool {
+	switch status {
+	case StatusRunning, StatusInterrupted, StatusFailed, StatusWaitingHuman:
+		return true
+	default:
+		return false
+	}
+}
+
 func cloneResumeState(in ResumeState) ResumeState {
 	out := ResumeState{
 		Version:         in.Version,
@@ -484,9 +634,18 @@ func cloneResumeState(in ResumeState) ResumeState {
 		LastOutputStep:  in.LastOutputStep,
 		Loop:            cloneLoopContext(in.Loop),
 		Failure:         in.Failure,
+		Human:           in.Human,
 		RouteCounters:   make(map[string][]int, len(in.RouteCounters)),
 		FailureCounters: make(map[string]int, len(in.FailureCounters)),
 		Attempts:        make(map[string]int, len(in.Attempts)),
+	}
+	if in.HumanGate != nil {
+		hg := *in.HumanGate
+		out.HumanGate = &hg
+	}
+	if in.HumanPreviousOutput != nil {
+		prev := *in.HumanPreviousOutput
+		out.HumanPreviousOutput = &prev
 	}
 	for k, v := range in.StepOutputs {
 		cp := v

@@ -398,7 +398,7 @@ func (s *Store) FinishRun(runID string, status engine.RunStatus, errMsg string, 
 	if !validRunID(runID) {
 		return fmt.Errorf("invalid run id %q", runID)
 	}
-	if status != engine.StatusSucceeded && status != engine.StatusFailed {
+	if status != engine.StatusSucceeded && status != engine.StatusFailed && status != engine.StatusWaitingHuman {
 		return fmt.Errorf("invalid final run status: %q", status)
 	}
 
@@ -414,7 +414,14 @@ func (s *Store) FinishRun(runID string, status engine.RunStatus, errMsg string, 
 	now := s.currentTime()
 	current.Status = string(status)
 	current.Error = errMsg
-	current.FinishedAt = formatTimestamp(now)
+	if status == engine.StatusWaitingHuman {
+		// A waiting run is not final: finished_at stays empty until it
+		// succeeds or fails. The lock is still released by the deferred call.
+		current.Error = ""
+		current.FinishedAt = ""
+	} else {
+		current.FinishedAt = formatTimestamp(now)
+	}
 	current.UpdatedAt = formatTimestamp(now)
 	current.Resume = resumeToDTO(state)
 	return s.writeState(root, dir, current)
@@ -553,7 +560,7 @@ func (s *Store) summarizeRun(runID string) engine.RunSummary {
 		return summary
 	}
 	switch engine.RunStatus(state.Status) {
-	case engine.StatusRunning, engine.StatusInterrupted, engine.StatusFailed:
+	case engine.StatusRunning, engine.StatusInterrupted, engine.StatusFailed, engine.StatusWaitingHuman:
 	default:
 		if state.Status == string(engine.StatusSucceeded) {
 			summary.Reason = "run_succeeded"
@@ -580,6 +587,8 @@ func summarizeProgress(state runState) string {
 		}
 	case "complete":
 		progress += " complete"
+	case "human_gate":
+		progress += " next=human_gate"
 	case "route_limit", "failure_limit":
 		progress += " " + sanitizeMeta(next.Kind)
 	}
@@ -767,6 +776,9 @@ func (s *Store) writeState(root *os.Root, dir string, state runState) error {
 		return fmt.Errorf("failed to encode %s: %w", runFileName, err)
 	}
 	data = append(data, '\n')
+	if len(data) > maxRunJSONBytes {
+		return fmt.Errorf("failed to encode %s: state exceeds %d bytes", runFileName, maxRunJSONBytes)
+	}
 	return s.writeAtomic(root, dir, runFileName, data)
 }
 

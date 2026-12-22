@@ -12,7 +12,7 @@ const usageText = `Alurai — AI flows as code for OpenCode.
 Usage:
   alurai validate [-flow string] [flow.yaml]
   alurai run [-input string] [-dir string] [-timeout duration] [-harness string] [-bin string] [-log-level string] [-parent-session string] [-save-output] [-flow string] [flow.yaml]
-  alurai resume [-dir string] [-timeout duration] [-log-level string] [-save-output] [-parent-session string] [-check] [run-id]
+  alurai resume [-dir string] [-timeout duration] [-log-level string] [-save-output] [-parent-session string] [-check] [-continue | -feedback string] [run-id]
   alurai install-command [-dir string] [-global] [-force]
 
 Commands:
@@ -39,6 +39,8 @@ Resume flags:
   -save-output            also save full artifacts for attempts after resume (stored setting is kept/OR-enabled)
   -parent-session string  OpenCode parent session ID for native child sessions on new attempts
   -check                  run only the candidate selection/pre-check and print safe JSON (no state changes)
+  -continue               approve a waiting_human run and continue the flow
+  -feedback string        revision feedback for a waiting_human run (non-empty; passed verbatim)
 
 Validate flags:
   -flow string       select a flow file: a bare filename is searched in .alurai/flows then the global alurai/flows directory; a path is resolved relative to cwd (or absolute). A selected flow never falls back to the default flow.yaml; cannot be combined with a positional [flow.yaml]

@@ -17,6 +17,10 @@ var (
 	// This sentinel is the same as flow.ErrUnsupportedStepType so flow
 	// validation and the executor registry share the same error class.
 	ErrUnsupportedStepType = flow.ErrUnsupportedStepType
+	// ErrSessionUnavailable marks an agent child session that no longer exists
+	// (for example 404/410/gone). The engine falls back to a new session with
+	// the re-rendered initial prompt plus human input instead of failing.
+	ErrSessionUnavailable = errors.New("agent session unavailable")
 )
 
 // PromptError marks a prompt loading or rendering failure (for example a

@@ -173,7 +173,7 @@ func cmdRun(args []string, stdout, stderr io.Writer) int {
 		_, _ = fmt.Fprintf(stderr, "error: failed to write report: %v\n", err)
 		return 1
 	}
-	if runErr != nil || res.Status != engine.StatusSucceeded {
+	if runErr != nil || !runExitedOK(res, runErr) {
 		logPath := filepath.Join(runDir, "alurai.log.jsonl")
 		if info, err := os.Stat(logPath); err == nil && info.Mode().IsRegular() {
 			_, _ = fmt.Fprintf(stderr, "detail: %s\n", logPath)

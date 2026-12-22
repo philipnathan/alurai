@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"time"
@@ -13,10 +14,11 @@ import (
 type RunStatus string
 
 const (
-	StatusRunning     RunStatus = "running"
-	StatusSucceeded   RunStatus = "succeeded"
-	StatusFailed      RunStatus = "failed"
-	StatusInterrupted RunStatus = "interrupted"
+	StatusRunning      RunStatus = "running"
+	StatusSucceeded    RunStatus = "succeeded"
+	StatusFailed       RunStatus = "failed"
+	StatusInterrupted  RunStatus = "interrupted"
+	StatusWaitingHuman RunStatus = "waiting_human"
 )
 
 // RunMeta is the metadata passed to RunStore.CreateRun and persisted in
@@ -70,6 +72,7 @@ type StepEnv struct {
 	Steps   map[string]flow.StepOutput
 	Loop    flow.LoopContext
 	Failure flow.FailureContext
+	Human   flow.HumanContext
 	Harness Harness
 }
 
@@ -115,6 +118,59 @@ type ResumeOptions struct {
 	TimeoutOverride  *time.Duration // nil = keep the stored timeout
 	EnableSaveOutput bool           // OR-enabled with the stored save_output
 	OnStepStart      func(index, total int, stepID string)
+	// ParentSessionID selects child-session mode for revisions when non-empty;
+	// empty uses the terminal harness path.
+	ParentSessionID string
+	// HumanAction is required for runs waiting at a human gate: continue or
+	// feedback. It must be empty for runs that are not waiting.
+	HumanAction HumanAction
+	// Feedback is the user's revision request for HumanActionFeedback. It is
+	// sensitive prompt data and is never formatted into errors or logs.
+	Feedback string
+}
+
+// HumanAction is the user's response to a waiting human gate.
+type HumanAction string
+
+const (
+	// HumanActionContinue approves the reviewed output and resumes the flow.
+	HumanActionContinue HumanAction = "continue"
+	// HumanActionFeedback requests a revision of the gated step's output.
+	HumanActionFeedback HumanAction = "feedback"
+)
+
+// ErrInvalidHumanAction marks a missing, conflicting, or inapplicable human
+// gate action (an invalid CLI usage class error).
+var ErrInvalidHumanAction = errors.New("invalid human gate action")
+
+// MaxFeedbackBytes bounds one feedback message so it cannot grow run.json past
+// the store's readable state limit.
+const MaxFeedbackBytes = 1 << 20
+
+// PreviousOutputRef identifies the earlier successful output file that backs
+// .Human.PreviousOutput without copying the full output into run.json.
+type PreviousOutputRef struct {
+	StepID  string
+	Attempt int
+	File    string
+	SHA256  string
+	Size    int64
+}
+
+// HumanGateState is the persisted cursor for a run waiting at a human gate.
+type HumanGateState struct {
+	StepID    string
+	Question  string
+	Round     int
+	SessionID string
+}
+
+// HumanGateResult is the safe report summary for a waiting_human run.
+type HumanGateResult struct {
+	StepID   string
+	Question string
+	Round    int
+	Output   string
 }
 
 // RunResult is the run result summary for the final CLI report.
@@ -126,6 +182,7 @@ type RunResult struct {
 	FailedStep string
 	Output     string
 	SaveOutput bool
+	HumanGate  *HumanGateResult
 }
 
 // ArtifactFiles returns the standard artifact file names for a step attempt 1:
@@ -149,7 +206,7 @@ func ArtifactFilesForAttempt(index int, id string, attempt int) (prompt, output,
 // NextAction is the deterministic resume cursor committed after each step
 // attempt and transition.
 type NextAction struct {
-	Kind      string `json:"kind"` // "step" | "complete" | "route_limit" | "failure_limit"
+	Kind      string `json:"kind"` // "step" | "complete" | "human_gate" | "route_limit" | "failure_limit"
 	StepID    string `json:"step_id,omitempty"`
 	GotoID    string `json:"goto_id,omitempty"`
 	MaxRounds int    `json:"max_rounds,omitempty"`
@@ -166,15 +223,18 @@ type OutputRef struct {
 
 // ResumeState is the explicit, versioned resume state stored in run.json.
 type ResumeState struct {
-	Version         int
-	Next            NextAction
-	StepOutputs     map[string]OutputRef
-	LastOutputStep  string
-	Loop            flow.LoopContext
-	Failure         flow.FailureContext
-	RouteCounters   map[string][]int
-	FailureCounters map[string]int
-	Attempts        map[string]int
+	Version             int
+	Next                NextAction
+	StepOutputs         map[string]OutputRef
+	LastOutputStep      string
+	Loop                flow.LoopContext
+	Failure             flow.FailureContext
+	HumanGate           *HumanGateState
+	Human               flow.HumanContext
+	HumanPreviousOutput *PreviousOutputRef
+	RouteCounters       map[string][]int
+	FailureCounters     map[string]int
+	Attempts            map[string]int
 }
 
 // RunSnapshot is the full persisted run state loaded from run.json.

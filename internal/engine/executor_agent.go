@@ -17,7 +17,7 @@ func (e *agentExecutor) Execute(ctx context.Context, env *StepEnv, step flow.Ste
 	if err != nil {
 		return StepResult{Prompt: step.Prompt}, &PromptError{Err: fmt.Errorf("failed to load prompt file: %w", err)}
 	}
-	prompt, err := flow.Render(tmpl, flow.NewTemplateDataWithContext(env.Dir, env.Input, env.Steps, env.Loop, env.Failure))
+	prompt, err := flow.Render(tmpl, flow.NewTemplateDataWithHumanContext(env.Dir, env.Input, env.Steps, env.Loop, env.Failure, env.Human))
 	if err != nil {
 		return StepResult{Prompt: tmpl}, &PromptError{Err: fmt.Errorf("failed to render prompt: %w", err)}
 	}
