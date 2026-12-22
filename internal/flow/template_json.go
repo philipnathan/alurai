@@ -16,6 +16,10 @@ func invalidLoopUse(reason string) error {
 	return fmt.Errorf("invalid use of .Loop: %s", reason)
 }
 
+func invalidFailureUse(reason string) error {
+	return fmt.Errorf("invalid use of .Failure: %s", reason)
+}
+
 // validateJSONActions walks every parsed template tree and enforces a
 // fail-closed whitelist for .Steps/.JSON access:
 //
@@ -175,6 +179,9 @@ func (w *jsonActionWalker) checkField(ident []string) error {
 	if ident[0] == "Loop" {
 		return w.checkLoopParts(ident[1:])
 	}
+	if ident[0] == "Failure" {
+		return w.checkFailureParts(ident[1:])
+	}
 	for _, part := range ident {
 		if part == "JSON" || part == "Steps" {
 			return invalidJSONUse("access through aliases or non-standard paths is not allowed")
@@ -182,8 +189,30 @@ func (w *jsonActionWalker) checkField(ident []string) error {
 		if part == "Loop" || part == "Outcome" {
 			return invalidLoopUse("access through aliases or non-standard paths is not allowed")
 		}
+		if part == "Failure" {
+			return invalidFailureUse("access through aliases or non-standard paths is not allowed")
+		}
 	}
 	return nil
+}
+
+// checkFailureParts enforces the fail-closed whitelist for .Failure access:
+// .Failure.Step, .Failure.Round, and .Failure.Error are allowed. Printing or
+// aliasing the whole .Failure object and deeper chains are rejected.
+func (w *jsonActionWalker) checkFailureParts(parts []string) error {
+	switch len(parts) {
+	case 0:
+		return invalidFailureUse("printing or aliasing the whole .Failure object is not allowed")
+	case 1:
+		switch parts[0] {
+		case "Step", "Round", "Error":
+			return nil
+		default:
+			return invalidFailureUse("only .Failure.Step, .Failure.Round, and .Failure.Error are supported")
+		}
+	default:
+		return invalidFailureUse("access through nested fields or aliases is not allowed")
+	}
 }
 
 // checkLoopParts enforces the fail-closed whitelist for .Loop access:
@@ -226,6 +255,60 @@ func loopPartsFromNode(n parse.Node) ([]string, bool) {
 		}
 	}
 	return nil, false
+}
+
+func failurePartsFromNode(n parse.Node) ([]string, bool) {
+	switch n := n.(type) {
+	case *parse.FieldNode:
+		if len(n.Ident) > 0 && n.Ident[0] == "Failure" {
+			return n.Ident[1:], true
+		}
+	case *parse.VariableNode:
+		if len(n.Ident) >= 2 && n.Ident[0] == "$" && n.Ident[1] == "Failure" {
+			return n.Ident[2:], true
+		}
+	}
+	return nil, false
+}
+
+func nodeMentionsFailure(n parse.Node) bool {
+	switch n := n.(type) {
+	case *parse.FieldNode:
+		for _, part := range n.Ident {
+			if part == "Failure" {
+				return true
+			}
+		}
+	case *parse.VariableNode:
+		for _, part := range n.Ident[1:] {
+			if part == "Failure" {
+				return true
+			}
+		}
+	case *parse.ChainNode:
+		for _, part := range n.Field {
+			if part == "Failure" {
+				return true
+			}
+		}
+		return nodeMentionsFailure(n.Node)
+	case *parse.PipeNode:
+		if n == nil {
+			return false
+		}
+		for _, cmd := range n.Cmds {
+			if nodeMentionsFailure(cmd) {
+				return true
+			}
+		}
+	case *parse.CommandNode:
+		for _, arg := range n.Args {
+			if nodeMentionsFailure(arg) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func nodeMentionsLoop(n parse.Node) bool {
@@ -413,12 +496,18 @@ func (w *jsonActionWalker) walk(n parse.Node) error {
 			if n.Ident[1] == "Loop" {
 				return w.checkLoopParts(n.Ident[2:])
 			}
+			if n.Ident[1] == "Failure" {
+				return w.checkFailureParts(n.Ident[2:])
+			}
 			for _, part := range n.Ident[1:] {
 				if part == "Steps" || part == "JSON" {
 					return invalidJSONUse("access through variables or aliases is not allowed")
 				}
 				if part == "Loop" || part == "Outcome" {
 					return invalidLoopUse("access through variables or aliases is not allowed")
+				}
+				if part == "Failure" {
+					return invalidFailureUse("access through variables or aliases is not allowed")
 				}
 			}
 			return nil
@@ -430,6 +519,9 @@ func (w *jsonActionWalker) walk(n parse.Node) error {
 			if part == "Loop" || part == "Outcome" {
 				return invalidLoopUse("access through variables or aliases is not allowed")
 			}
+			if part == "Failure" {
+				return invalidFailureUse("access through variables or aliases is not allowed")
+			}
 		}
 		return nil
 	case *parse.ChainNode:
@@ -440,9 +532,15 @@ func (w *jsonActionWalker) walk(n parse.Node) error {
 			if part == "Loop" || part == "Outcome" {
 				return invalidLoopUse("access through chained expressions is not allowed")
 			}
+			if part == "Failure" {
+				return invalidFailureUse("access through chained expressions is not allowed")
+			}
 		}
 		if nodeMentionsLoop(n.Node) {
 			return invalidLoopUse("access through chained expressions is not allowed")
+		}
+		if nodeMentionsFailure(n.Node) {
+			return invalidFailureUse("access through chained expressions is not allowed")
 		}
 		return w.walk(n.Node)
 	default:
@@ -511,6 +609,12 @@ func (w *jsonActionWalker) walkIndexCommand(c *parse.CommandNode) error {
 				return nil
 			}
 			return invalidLoopUse(`only index .Loop.Outcome "<literal-field>" is allowed`)
+		}
+		if parts, ok := failurePartsFromNode(c.Args[1]); ok {
+			if len(parts) == 1 && (parts[0] == "Step" || parts[0] == "Round" || parts[0] == "Error") {
+				return invalidFailureUse("index is not supported for .Failure fields; use dot access such as .Failure.Step")
+			}
+			return invalidFailureUse("printing or aliasing the whole .Failure object is not allowed")
 		}
 		if parts, ok := stepsPartsFromNode(c.Args[1]); ok {
 			// index .Steps.<id>.JSON "<literal field>"

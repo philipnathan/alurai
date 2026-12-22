@@ -14,19 +14,23 @@ var ErrUnsupportedStepType = errors.New("unsupported step type")
 
 var idPattern = regexp.MustCompile(`^[a-z][a-z0-9_]*$`)
 
-// Validate checks all YAML v1 rules, validates any output contracts, and then
-// dry-runs every prompt using Input "x", output "x", and deterministic sample
-// values for required JSON fields of previous steps. Relative .File paths
-// resolve against projectRoot (cwd for validate, -dir for run).
+// Validate checks all YAML v1 rules, validates any output contracts, route
+// configuration, and failure policies, and then dry-runs every prompt using
+// Input "x", output "x", deterministic sample values for required JSON fields
+// of previous steps, and zero Loop/Failure contexts. Relative .File and
+// prompt_file paths resolve against projectRoot (cwd for validate, -dir for
+// run).
 func Validate(f *Flow, projectRoot string) error {
 	if f == nil {
 		return errors.New("flow is nil")
 	}
-	// Fail-closed: always recompute compiled schemas and routes so a failed
-	// validation never leaves stale configuration behind.
+	// Fail-closed: always recompute compiled schemas, routes, and failure
+	// policies so a failed validation never leaves stale configuration behind.
+	f.failure = nil
 	for i := range f.Steps {
 		f.Steps[i].schema = nil
 		f.Steps[i].routes = nil
+		f.Steps[i].failure = nil
 	}
 	applyDefaults(f)
 
@@ -65,8 +69,8 @@ func Validate(f *Flow, projectRoot string) error {
 		if s.Type != "agent" {
 			return fmt.Errorf("step #%d %q: %w: %q (only \"agent\" is supported)", idx, s.ID, ErrUnsupportedStepType, s.Type)
 		}
-		if strings.TrimSpace(s.Prompt) == "" {
-			return stepErrorf(idx, s.ID, "prompt is required")
+		if err := validateStepPromptSource(s, idx); err != nil {
+			return err
 		}
 
 		if s.outputNode != nil {
@@ -95,13 +99,51 @@ func Validate(f *Flow, projectRoot string) error {
 		routes[i] = compiled
 	}
 
-	// Second pass: dry-run render each prompt in order with sample previous outputs.
+	// Pre-pass for failure policies: validate flow-level defaults and explicit
+	// step-level overrides using the complete step ID map before rendering any
+	// prompt, reading any prompt_file, or reading any .File reference.
+	var flowFailure *FailurePolicy
+	if f.onFailureNode != nil {
+		compiled, err := validateFailureNode(f.onFailureNode, stepIndexes, -1)
+		if err != nil {
+			return fmt.Errorf("invalid flow configuration: %w", err)
+		}
+		flowFailure = compiled
+	}
+	stepFailures := make([]*FailurePolicy, len(f.Steps))
+	for i := range f.Steps {
+		s := &f.Steps[i]
+		if s.onFailureNode == nil {
+			continue
+		}
+		compiled, err := validateFailureNode(s.onFailureNode, stepIndexes, i)
+		if err != nil {
+			return stepErrorf(i+1, s.ID, "%v", err)
+		}
+		stepFailures[i] = compiled
+	}
+	if flowFailure != nil && flowFailure.Action == FailureActionGoto {
+		for i := range f.Steps {
+			if stepFailures[i] == nil && f.Steps[i].ID == flowFailure.GotoID {
+				return stepErrorf(i+1, f.Steps[i].ID,
+					"inherited on_failure.goto %q must not target the current step; define a step-level on_failure for this step",
+					flowFailure.GotoID)
+			}
+		}
+	}
+
+	// Second pass: dry-run render each prompt in order with sample previous
+	// outputs. A prompt_file is read and checked like a .File reference.
 	steps := make(map[string]StepOutput, len(f.Steps))
 	for i := range f.Steps {
 		s := &f.Steps[i]
 		idx := i + 1
 
-		if _, err := Render(s.Prompt, NewTemplateData(projectRoot, "x", steps)); err != nil {
+		tmpl, err := s.PromptTemplate(projectRoot)
+		if err != nil {
+			return stepErrorf(idx, s.ID, "failed to load prompt file: %v", err)
+		}
+		if _, err := Render(tmpl, NewTemplateData(projectRoot, "x", steps)); err != nil {
 			return stepErrorf(idx, s.ID, "failed to render prompt: %v", err)
 		}
 
@@ -115,10 +157,31 @@ func Validate(f *Flow, projectRoot string) error {
 		steps[s.ID] = StepOutput{Output: "x", JSON: jsonObj}
 	}
 
-	// Commit compiled schemas and routes only after the whole flow validates.
+	// Commit compiled schemas, routes, and failure policies only after the
+	// whole flow validates.
+	f.failure = flowFailure
 	for i := range f.Steps {
 		f.Steps[i].schema = schemas[i]
 		f.Steps[i].routes = routes[i]
+		f.Steps[i].failure = stepFailures[i]
+	}
+	return nil
+}
+
+func validateStepPromptSource(s *Step, idx int) error {
+	hasPrompt := s.promptSet || s.Prompt != ""
+	hasPromptFile := s.promptFileSet || s.PromptFile != ""
+	if hasPrompt && hasPromptFile {
+		return stepErrorf(idx, s.ID, "prompt and prompt_file are mutually exclusive")
+	}
+	if hasPromptFile {
+		if strings.TrimSpace(s.PromptFile) == "" {
+			return stepErrorf(idx, s.ID, "prompt_file must not be empty")
+		}
+		return nil
+	}
+	if strings.TrimSpace(s.Prompt) == "" {
+		return stepErrorf(idx, s.ID, "prompt is required (or set prompt_file)")
 	}
 	return nil
 }

@@ -19,7 +19,7 @@ file through OpenCode. It works in two modes:
 | Page | What it covers |
 |---|---|
 | [Install Alurai](01-install.md) | Prerequisites, building the CLI, `PATH`, installing/upgrading the OpenCode plugin |
-| [Write flows](02-writing-flows.md) | YAML format, step fields, templates, validation rules |
+| [Write flows](02-writing-flows.md) | YAML format, step fields, prompt variables, per-step skill files (`prompt_file`), validated JSON output, bounded routes/loops, failure handling (`on_failure`), validation rules |
 | [Run flows from the terminal](03-running-terminal.md) | `validate`, `run`, report examples, timeouts, cancellation |
 | [Use Alurai in OpenCode chat](04-using-in-opencode.md) | `/run-flow` flags, how child sessions work, limitations |
 | [Flow resolution](05-flow-resolution.md) | Default and global flow locations, `-flow` rules |

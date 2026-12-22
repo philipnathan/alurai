@@ -48,6 +48,56 @@ func TestCompleteExampleUsesValidatedJSONOutput(t *testing.T) {
 	}
 }
 
+func TestCompleteExampleUsesPromptFileAndFailurePolicies(t *testing.T) {
+	f, err := flow.LoadFile("flow-complete.yaml")
+	if err != nil {
+		t.Fatalf("LoadFile: %v", err)
+	}
+	if err := flow.Validate(f, "."); err != nil {
+		t.Fatalf("Validate: %v", err)
+	}
+	var plan, implement, security *flow.Step
+	for i := range f.Steps {
+		switch f.Steps[i].ID {
+		case "plan":
+			plan = &f.Steps[i]
+		case "implement":
+			implement = &f.Steps[i]
+		case "security":
+			security = &f.Steps[i]
+		}
+	}
+	if plan == nil || plan.PromptFile != "skills/plan/SKILL.md" || plan.Prompt != "" {
+		t.Fatalf("plan step must demonstrate prompt_file: %+v", plan)
+	}
+	tmpl, err := plan.PromptTemplate(".")
+	if err != nil {
+		t.Fatalf("plan PromptTemplate: %v", err)
+	}
+	if !strings.Contains(tmpl, "{{ .Input }}") {
+		t.Errorf("example skill file was not loaded/rendered: %q", tmpl)
+	}
+	if implement == nil || !strings.Contains(implement.Prompt, ".Failure.Step") ||
+		!strings.Contains(implement.Prompt, ".Failure.Round") ||
+		!strings.Contains(implement.Prompt, ".Failure.Error") {
+		t.Error("complete example implement prompt must demonstrate .Failure fields")
+	}
+	flowPolicy := f.EffectiveOnFailure(0)
+	if flowPolicy.Retry.MaxAttempts != 2 || flowPolicy.Retry.Backoff != flow.BackoffExponential ||
+		flowPolicy.Retry.Delay <= 0 || flowPolicy.Retry.MaxDelay < flowPolicy.Retry.Delay {
+		t.Errorf("flow-level on_failure policy = %+v", flowPolicy)
+	}
+	if security == nil {
+		t.Fatal("missing security step")
+	}
+	securityPolicy := f.EffectiveOnFailure(3)
+	if securityPolicy.Action != flow.FailureActionGoto || securityPolicy.GotoID != "implement" ||
+		securityPolicy.MaxRounds != 1 || securityPolicy.Retry.MaxAttempts != 2 ||
+		securityPolicy.Retry.Backoff != flow.BackoffFixed {
+		t.Errorf("security step on_failure policy = %+v", securityPolicy)
+	}
+}
+
 func TestWritingFlowsExampleSnippetMatchesCompleteFlow(t *testing.T) {
 	doc, err := os.ReadFile(filepath.Join("..", "docs", "02-writing-flows.md"))
 	if err != nil {

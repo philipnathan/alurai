@@ -47,27 +47,30 @@ type runFileJSON struct {
 }
 
 type stepFileJSON struct {
-	Index      int    `json:"index"`
-	ID         string `json:"id"`
-	Type       string `json:"type"`
-	Status     string `json:"status"`
-	Attempts   int    `json:"attempts"`
-	Attempt    int    `json:"attempt"`
-	LoopFrom   string `json:"loop_from"`
-	LoopRound  int    `json:"loop_round"`
-	Agent      string `json:"agent"`
-	Model      string `json:"model"`
-	SessionID  string `json:"session_id"`
-	ExitCode   int    `json:"exit_code"`
-	ToolErrors int    `json:"tool_errors"`
-	PromptFile string `json:"prompt_file"`
-	OutputFile string `json:"output_file"`
-	RawFile    string `json:"raw_file"`
-	StderrFile string `json:"stderr_file"`
-	StartedAt  string `json:"started_at"`
-	FinishedAt string `json:"finished_at"`
-	DurationMS int64  `json:"duration_ms"`
-	Error      string `json:"error"`
+	Index        int    `json:"index"`
+	ID           string `json:"id"`
+	Type         string `json:"type"`
+	Status       string `json:"status"`
+	Attempts     int    `json:"attempts"`
+	Attempt      int    `json:"attempt"`
+	RetryAttempt int    `json:"retry_attempt"`
+	LoopFrom     string `json:"loop_from"`
+	LoopRound    int    `json:"loop_round"`
+	FailureFrom  string `json:"failure_from"`
+	FailureRound int    `json:"failure_round"`
+	Agent        string `json:"agent"`
+	Model        string `json:"model"`
+	SessionID    string `json:"session_id"`
+	ExitCode     int    `json:"exit_code"`
+	ToolErrors   int    `json:"tool_errors"`
+	PromptFile   string `json:"prompt_file"`
+	OutputFile   string `json:"output_file"`
+	RawFile      string `json:"raw_file"`
+	StderrFile   string `json:"stderr_file"`
+	StartedAt    string `json:"started_at"`
+	FinishedAt   string `json:"finished_at"`
+	DurationMS   int64  `json:"duration_ms"`
+	Error        string `json:"error"`
 }
 
 type failingWriter struct {

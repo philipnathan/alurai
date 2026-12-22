@@ -43,13 +43,13 @@ Rules:
 | Flag | Default | Meaning |
 |---|---|---|
 | `-input` | `""` | Value for `{{ .Input }}` |
-| `-dir` | `.` | Project root; OpenCode runs here and (with `-save-output`) `.alurai/runs/` is created here. Must exist and be a directory. Relative `-flow` paths and relative `{{ .File "path" }}` references in prompts resolve against this directory |
-| `-timeout` | `0` | Per-step timeout; `0` disables it (no deadline); negative is invalid |
+| `-dir` | `.` | Project root; OpenCode runs here and (with `-save-output`) `.alurai/runs/` is created here. Must exist and be a directory. Relative `-flow` paths and relative `{{ .File "path" }}`/`prompt_file` paths in step prompts resolve against this directory |
+| `-timeout` | `0` | Per-step attempt timeout; `0` disables it (no deadline); each retry attempt gets a fresh timeout; negative is invalid |
 | `-harness` | `opencode` | Harness to use; MVP only supports `opencode` |
 | `-bin` | `opencode` | Path/name of the OpenCode executable |
 | `-log-level` | `info` | `debug\|info\|warn\|error` for `alurai.log.jsonl` (written only with `-save-output`); other values = exit 2 |
 | `-parent-session` | `""` | OpenCode parent session ID; runs each step as a native child session via `opencode api` instead of `opencode run` (used by `/run-flow`) |
-| `-save-output` | `false` | Save run artifacts under `.alurai/runs/<run-id>/` (flow snapshot, `run.json`, per-attempt artifacts, log). Rendered `NN_<id>.prompt.txt` includes content inserted by `.File`, while `alurai.log.jsonl` never contains prompt or file content. Repeated attempts use `NN_<id>.attempt-N.*`. When false, nothing is written under `.alurai/runs/` and reports show `artifacts: not saved` |
+| `-save-output` | `false` | Save run artifacts under `.alurai/runs/<run-id>/` (flow snapshot, `run.json`, per-attempt artifacts, log). Rendered `NN_<id>.prompt.txt` includes content inserted by `.File` and the rendered `prompt_file` skill template, while `alurai.log.jsonl` never contains prompt or file content. Repeated attempts (loop, retry, failure goto) use `NN_<id>.attempt-N.*`. When false, nothing is written under `.alurai/runs/` and reports show `artifacts: not saved` |
 | `-flow` | `""` | Select the flow: bare filename (e.g. `ringkas-dokumen.yaml`) is searched in `<dir>/.alurai/flows/` then global `flows/`; a path resolves relative to `-dir` or absolute; never falls back to default `flow.yaml`; cannot be combined with positional `flow.yaml`; empty value invalid; repeated flag uses last value |
 
 See [Flow resolution](05-flow-resolution.md) for the full lookup rules and
@@ -63,34 +63,43 @@ See [Flow resolution](05-flow-resolution.md) for the full lookup rules and
 
 `validate` prints `OK: "<name>", <N> step` (or `steps`) to stdout. It never
 calls OpenCode/LLM and never creates files under `.alurai/runs/`. It validates
-the YAML, step rules, any `output` contract, any `route` configuration
-(`when`, `goto`, `max_rounds`) in a pre-pass, and dry-run renders every prompt
-(including `.Steps.<id>.JSON` references using deterministic sample values for
-required fields of prior steps and the zero `.Loop` context). Invalid
-output/schema/route configuration or template references fail with exit code
-`1` and a clear error on stderr.
+the YAML, step rules, `prompt`/`prompt_file` exclusivity and referenced prompt
+files, any `output` contract, any `route` configuration (`when`, `goto`,
+`max_rounds`), any flow/step `on_failure` policy (`retry`, `max_attempts`,
+`delay`, `backoff`, `max_delay`, `action`, `goto`, `max_rounds`) in pre-passes,
+and dry-run renders every prompt (including `.Steps.<id>.JSON` references using
+deterministic sample values for required fields of prior steps and the zero
+`.Loop`/`.Failure` contexts). Invalid output/schema/route/on_failure
+configuration, `prompt`/`prompt_file` misuse, or template/file references fail
+with exit code `1` and a clear error on stderr.
 
-No new CLI flags are introduced for `.File` or validated JSON output; `validate` has no `-dir` flag. It
-resolves and reads every file referenced by
-`{{ .File "path" }}` in every step's prompt, using the current working directory
-as the project root for relative paths (even when the flow file itself is
-selected with an absolute path from another directory). Absolute paths and
-paths with `..` are allowed; each file must be a regular readable file of at
-most 1 MiB (1,048,576 bytes). A missing file, directory, non-regular file,
-unreadable file, oversized file, or invalid `.File` form makes `validate` exit
-with code `1` and an error naming the flow, step, reference path, and reason,
-without creating any run artifacts.
+No new CLI flags are introduced for `.File`, `prompt_file`, validated JSON
+output, or `on_failure`; `validate` has no `-dir` flag. It resolves and reads
+every file referenced by `{{ .File "path" }}` or `prompt_file` in every step,
+using the current working directory as the project root for relative paths
+(even when the flow file itself is selected with an absolute path from another
+directory). Absolute paths and paths with `..` are allowed; each file must be a
+regular readable file of at most 1 MiB (1,048,576 bytes). A missing file,
+directory, non-regular file, unreadable file, oversized file, invalid template,
+or invalid `.File` form makes `validate` exit with code `1` and an error naming
+the flow, step, file/reference path, and reason, without creating any run
+artifacts.
 
-`run` uses `-dir` as the project root for relative `.File` references and reads
-each referenced file again when each step prompt is rendered. Flow, `output`,
-and `route` configuration are validated before the run is created: an invalid
-`output`/`route` contract or template `.JSON`/`.Loop` reference fails `run` with
-exit code `1` and only an error on stderr, without calling the harness, writing
-a run report, or creating `.alurai/runs/`. At runtime, a step whose final output
-does not satisfy its validated JSON contract fails fast (exit code `1`); with
-`-save-output` its four step artifacts are still written (including the raw
-invalid output), while `run.json`, logs, stderr, and the failure report remain
-free of raw output/field values/undeclared field names.
+`run` uses `-dir` as the project root for relative `.File` and `prompt_file`
+paths and reads each referenced file again when each attempt prompt is rendered
+(including retries). Flow, `output`, `route`, and `on_failure` configuration are
+validated before the run is created: an invalid contract/template reference
+fails `run` with exit code `1` and only an error on stderr, without calling the
+harness, writing a run report, or creating `.alurai/runs/`. At runtime, a step
+whose final output does not satisfy its validated JSON contract fails that
+attempt; the effective `on_failure` policy may retry it or jump on failure, and
+without `on_failure` the run fails fast (exit code `1`). With `-save-output`,
+its artifacts are still written per attempt (including raw invalid output);
+`run.json`, logs, stderr, and the failure report remain free of raw
+output/field values/undeclared field names (log-safe failure errors are used for
+`.Failure.Error` and logs). A run that recovers via retry/`on_failure` `goto`
+exits `0` and reports `status: succeeded` with failed attempts still listed in
+`steps:`/`run.json`.
 
 ## Validated JSON output
 
@@ -108,15 +117,22 @@ the engine.
 A step with a JSON `output` contract may declare `route` entries that jump back
 to an earlier step when validated fields match (`when`), up to `max_rounds` per
 route entry. The target step receives the reviewer context through `.Loop.From`,
-`.Loop.Round`, and `.Loop.Outcome.<required-field>`. No new CLI flags are added;
-`validate` checks route configuration offline before reading `.File`, and `run`
-executes the bounded loop with per-attempt artifacts, additive `run.json` fields
-(`attempt`, `loop_from`, `loop_round`), and safe operational logs. See
-[Write flows](02-writing-flows.md#bounded-routing-and-loops-route) for syntax,
-validation, template rules, sequential rework behavior, failure semantics, and
-privacy notes. Not supported: `type: shell`, retries for step failures,
-forward/free `goto`, conditions referencing other steps, OR conditions, human
-approval gates, and full JSON Schema.
+`.Loop.Round`, and `.Loop.Outcome.<required-field>`. A step may also declare
+`prompt_file` (a bounded template file, for example a per-step skill) instead
+of inline `prompt`, and flow/step `on_failure` policies for bounded retries and
+failure jumps with `.Failure.Step`, `.Failure.Round`, and `.Failure.Error`. No
+new CLI flags are added; `validate` checks this configuration offline before
+reading files, and `run` executes bounded loops/retries/failure jumps with
+per-attempt artifacts, additive `run.json` fields (`attempt`, `retry_attempt`,
+`loop_from`, `loop_round`, `failure_from`, `failure_round`), and safe
+operational logs. See
+[Write flows](02-writing-flows.md#bounded-routing-and-loops-route),
+[Per-step skill files](02-writing-flows.md#per-step-skill-files-prompt_file),
+and [Failure handling](02-writing-flows.md#failure-handling-on_failure) for
+syntax, validation, template rules, and privacy notes. Not supported:
+`type: shell`, `continue`/skip-on-failure, retry conditions/error-type
+expressions, jitter, per-step timeout overrides, conditions referencing other
+steps, OR conditions, human approval gates, and full JSON Schema.
 
 `run` reports and artifacts can contain raw model output (including validated
 JSON values and loop feedback) on success or with `-save-output`; treat
@@ -137,6 +153,6 @@ for when and how to run `install-command`.
 
 | Code | Meaning |
 |---|---|
-| `0` | Success (`validate` OK / `run` completed all steps / command installed) |
-| `1` | Validation failure, step failure, timeout, runtime/IO error, existing integration file without `-force` |
+| `0` | Success (`validate` OK / `run` completed all steps, including a recovered retry or `on_failure` `goto` / command installed) |
+| `1` | Validation failure, exhausted step failure, timeout, runtime/IO error, exhausted `route`/`on_failure` rounds, existing integration file without `-force` |
 | `2` | Invalid CLI usage (bad flag/argument, missing `-dir`, etc.) |

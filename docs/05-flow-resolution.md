@@ -35,6 +35,10 @@ alurai validate -flow development.yaml   # bare filename: project flows then glo
 - **A path** (containing `/`, `..`, or absolute) is resolved relative to the
   project root (`-dir` for `run`, or the current directory for `validate`) or
   used directly when absolute; it is tried exactly with no fallback.
+- Flow selection does not change the project root for relative `prompt_file`
+  or `{{ .File "path" }}` references inside steps: they resolve from `-dir` for
+  `run` and the current working directory for `validate` (see
+  [Write flows](02-writing-flows.md#per-step-skill-files-prompt_file)).
 
 A selected flow never falls back to the default `flow.yaml`: if the chosen file
 is missing, unreadable, not a regular file, or invalid, the command fails with

@@ -74,6 +74,7 @@ type fakeStore struct {
 	finishErrors   []string
 
 	createErr   error
+	onCreate    func()
 	openLogErr  error
 	recordErr   error
 	recordErrAt int
@@ -88,6 +89,9 @@ func (s *fakeStore) CreateRun(meta RunMeta) (string, error) {
 	s.meta = meta
 	if s.createdRunID == "" {
 		s.createdRunID = "run-1"
+	}
+	if s.onCreate != nil {
+		s.onCreate()
 	}
 	return s.createdRunID, nil
 }

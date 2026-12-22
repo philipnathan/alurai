@@ -5,6 +5,13 @@ A flow is one YAML file containing ordered agent steps. Save it in
 file its own unique `name` and select it with `-flow` / `--flow` (see
 [Flow resolution](05-flow-resolution.md)).
 
+A step supplies its prompt either inline with `prompt` or from a separate
+template file with `prompt_file` (for example `.alurai/skills/<step-id>/SKILL.md`).
+`prompt` and `prompt_file` are mutually exclusive; exactly one is required. See
+[Per-step skill files](#per-step-skill-files-prompt_file). Optional
+`on_failure` controls bounded retries and failure jumps; see
+[Failure handling](#failure-handling-on_failure).
+
 ## Starter flow
 
 The starter flow in `examples/flow.yaml` is deliberately simple and uses
@@ -28,25 +35,33 @@ alurai validate
 ## Complete example
 
 A complete flow using every currently supported field (`version`, `name`,
-`steps`, `id`, `type`, `prompt`, optional `agent`, optional `model`, optional
-`output`, and optional `route`) and every prompt variable, including `.Loop`.
-A copy is in [`examples/flow-complete.yaml`](../examples/flow-complete.yaml):
+`steps`, `id`, `type`, `prompt` / `prompt_file`, optional `agent`, optional
+`model`, optional `output`, optional `route`, flow-level and step-level
+`on_failure`) and every prompt variable, including `.Loop` and `.Failure`. A
+copy is in [`examples/flow-complete.yaml`](../examples/flow-complete.yaml);
+the referenced prompt file is
+[`examples/skills/plan/SKILL.md`](../examples/skills/plan/SKILL.md):
 
 ```yaml
 # Complete example of every flow field currently supported by Alurai.
 # Remove `agent` / `model` to use OpenCode's default agent and model, or set
 # them to values that exist in your OpenCode environment (see `opencode models`).
 #
+# Optional: put a step's prompt template in its own skill file with
+# `prompt_file:`. The path resolves from the project root (`-dir` for run, cwd
+# for validate), like `{{ .File "path" }}`. The file must be a regular readable
+# file of at most 1 MiB (1,048,576 bytes); its content is rendered as a Go
+# template, so it can use .Input, .Steps, .Loop, .Failure, and .File. Use
+# `prompt` and `prompt_file` exclusively, never both; there is no auto-discovery.
+#
 # Optional: include a repository rules file inside a prompt with:
 #   prompt: |
 #     Follow these rules:
 #     {{ .File "docs/rules.md" }}
-# Relative paths resolve from the project root (`-dir` for run, cwd for
-# validate); the file must be a regular readable file of at most 1 MiB
-# (1,048,576 bytes). Content is inserted literally and is not evaluated as a
-# template. Only paths written explicitly in the flow are read; there is no
-# auto-discovery. Rules that must always apply to every OpenCode session should
-# still be configured through OpenCode's instructions mechanism.
+# Content is inserted literally and is not evaluated as a template. Only paths
+# written explicitly in the flow are read. Rules that must always apply to
+# every OpenCode session should still be configured through OpenCode's
+# instructions mechanism.
 #
 # Optional: validate a step's final JSON answer with `output` and use the
 # declared required fields in later prompts via `.Steps.<id>.JSON.<field>`.
@@ -57,22 +72,39 @@ A copy is in [`examples/flow-complete.yaml`](../examples/flow-complete.yaml):
 # of jumps per route entry, and the target step reads the reviewer's feedback
 # through `.Loop.From`, `.Loop.Round`, and `.Loop.Outcome.<field>`. Guard the
 # rework branch so dry-run validation passes with the zero loop context.
+#
+# Optional: configure failure handling with `on_failure` at flow level (default
+# for every step) or step level (replaces the flow-level policy entirely).
+# `retry` retries a failed attempt up to `max_attempts` (including the first)
+# with `delay`, `backoff: fixed|exponential`, and optional `max_delay`. After
+# retries, `action: abort` fails the run (default); `action: goto` jumps to
+# another step at most `max_rounds` times and exposes `.Failure.Step`,
+# `.Failure.Round`, and `.Failure.Error`. Technical failures, timeouts, empty
+# output, and invalid JSON output retry; prompt/file/template errors and
+# cancellation do not.
 version: 1
 name: plan-implement-review
+on_failure:
+  retry:
+    max_attempts: 2
+    delay: 2s
+    backoff: exponential
+    max_delay: 10s
 steps:
   - id: plan
     type: agent
-    prompt: |
-      Draft a short numbered implementation plan for this request:
-      {{ .Input }}
-
-      Return only the plan.
+    prompt_file: skills/plan/SKILL.md
   - id: implement
     type: agent
     agent: build
     model: opencode-go/deepseek-v4.1-flash
     prompt: |
-      {{- if eq .Loop.From "qa" }}
+      {{- if .Failure.Step }}
+      {{ .Failure.Step }} failed technically (failure round {{ .Failure.Round }}):
+      {{ .Failure.Error }}
+
+      Recover safely and continue the implementation.
+      {{- else if eq .Loop.From "qa" }}
       QA rejected the previous implementation (QA rework round {{ .Loop.Round }}).
       Fix the following feedback without breaking existing changes:
 
@@ -106,7 +138,6 @@ steps:
     output:
       format: json
       schema:
-        type: object
         required: [verdict, feedback]
         properties:
           verdict:
@@ -135,7 +166,6 @@ steps:
     output:
       format: json
       schema:
-        type: object
         required: [verdict, feedback]
         properties:
           verdict:
@@ -148,6 +178,14 @@ steps:
           verdict: changes_requested
         goto: implement
         max_rounds: 2
+    on_failure:
+      retry:
+        max_attempts: 2
+        delay: 1s
+        backoff: fixed
+      action: goto
+      goto: implement
+      max_rounds: 1
   - id: report
     type: agent
     prompt: |
@@ -166,7 +204,11 @@ steps:
 `type: agent` is currently the only supported step type. `output` is optional;
 see [Validated JSON output](#validated-json-output-output). `route` is optional
 and requires an `output` contract; see
-[Bounded routing and loops](#bounded-routing-and-loops-route).
+[Bounded routing and loops](#bounded-routing-and-loops-route). `prompt_file`
+loads a step prompt template from a bounded file (mutually exclusive with
+`prompt`); see [Per-step skill files](#per-step-skill-files-prompt_file).
+`on_failure` (flow-level default or step-level override) configures retries and
+failure jumps; see [Failure handling](#failure-handling-on_failure).
 
 > **Permissions for implementation steps:** in terminal mode each step runs
 > through `opencode run`, which cannot prompt for permissions. If a step needs
@@ -187,11 +229,14 @@ and requires an `output` contract; see
 | `steps` | yes | – | at least 1 step, executed in order |
 | `steps[].id` | yes | – | unique, matches `^[a-z][a-z0-9_]*$`; used in template references |
 | `steps[].type` | no | `agent` | MVP only supports `agent` |
-| `steps[].prompt` | yes | – | prompt; supports templates |
+| `steps[].prompt` | one of `prompt` / `prompt_file` | – | inline prompt template; mutually exclusive with `prompt_file` |
+| `steps[].prompt_file` | one of `prompt` / `prompt_file` | – | path to a prompt template file (for example a per-step skill file); mutually exclusive with `prompt` |
 | `steps[].agent` | no | OpenCode default | passthrough string to `--agent` |
 | `steps[].model` | no | OpenCode default | `provider/model` format; see `opencode models` |
 | `steps[].output` | no | – | validated JSON output contract (`format: json` + `schema`); see [Validated JSON output](#validated-json-output-output) |
 | `steps[].route` | no | – | bounded routing rules evaluated after validated JSON output; see [Bounded routing and loops](#bounded-routing-and-loops-route) |
+| `steps[].on_failure` | no | flow-level or default | step-level failure policy; replaces the flow-level policy entirely; see [Failure handling](#failure-handling-on_failure) |
+| `on_failure` (top level) | no | abort, no retry | flow-level default failure policy for steps without their own `on_failure`; see [Failure handling](#failure-handling-on_failure) |
 
 ## Prompt variables and helpers
 
@@ -206,7 +251,13 @@ the following data fields and one explicit file helper:
 | `{{ .Loop.From }}` | string | Step id of the reviewer that triggered the most recent route jump (`""` before any jump). | Every step; zero value during `validate` |
 | `{{ .Loop.Round }}` | integer | 1-based round for the route entry that triggered the most recent jump (`0` before any jump). | Every step; zero value during `validate` |
 | `{{ .Loop.Outcome.<field> }}` | string / bool / string-based number | A declared **required** field from the validated JSON output of the step that triggered the most recent jump. Use `{{ index .Loop.Outcome "field-name" }}` for non-identifier names. | Every step; empty object during `validate` |
+| `{{ .Failure.Step }}` | string | Step id of the step whose final failure triggered the most recent `on_failure` `goto` (`""` before any failure jump). | Every step; zero value during `validate` |
+| `{{ .Failure.Round }}` | integer | 1-based failure-jump count for the failing step's policy (`0` before any failure jump). | Every step; zero value during `validate` |
+| `{{ .Failure.Error }}` | string | Log-safe error message of the failure that triggered the most recent `on_failure` `goto` (`""` before any failure jump). | Every step; zero value during `validate` |
 | `{{ .File "path" }}` | string | The literal content of the explicitly named file (see [Including files in prompts](#including-files-in-prompts-file)). | Every step |
+
+- `prompt_file` content is rendered as the step's prompt template, so it can use
+  every variable in this table (including `.File`).
 
 - Forward references, self-references, or unknown ids are rejected during
   `validate` / render.
@@ -228,6 +279,12 @@ the following data fields and one explicit file helper:
   `.Loop.Outcome.<field>`, and `index .Loop.Outcome "<literal-field>"` are
   allowed; printing/aliasing/iterating `.Loop` or `.Loop.Outcome`, dynamic keys,
   chains, and `with`/`range` over those objects are rejected.
+  `.Failure` access is also fail-closed: only `.Failure.Step`,
+  `.Failure.Round`, and `.Failure.Error` are allowed; printing/aliasing/iterating
+  or indexing the whole `.Failure` object, unknown subfields, and chains are
+  rejected. `.Failure` fields are strings/integers with zero values, so guarded
+  or direct access works during dry-run validation (use `.Failure.Step` to
+  distinguish recovery from its zero value).
 - Literal `{{` in the flow prompt must be escaped as `{{ "{{" }}`.
 
 ## Validated JSON output (`output`)
@@ -299,7 +356,8 @@ steps:
 This is a deliberately small subset, not full JSON Schema. There are no nested
 objects/arrays, `$ref`, `oneOf`/`anyOf`, `pattern`, `format`, numeric or string
 bounds, or type coercion. Bounded routing back to an earlier step is provided
-separately by `route`; retries and `type: shell` are not part of this feature.
+separately by `route`; retries and failure jumps are provided separately by
+`on_failure`; `type: shell` is not supported.
 
 ### Strict parsing and runtime validation
 
@@ -326,8 +384,11 @@ exactly one JSON value:
   value without conversion to `float64`/`int64`, so precision is not lost.
   Leading/trailing whitespace must be JSON whitespace (space, tab, LF, CR);
   invalid UTF-8 and unpaired UTF-16 surrogate escapes are rejected.
-- There is no extraction or repair of model output and no automatic retry. If
-  the model can't follow the contract, the step fails.
+- There is no extraction or repair of model output. If the model can't follow
+  the contract, the step fails — unless its effective `on_failure` policy allows
+  bounded retries (which re-run the whole step attempt) or a bounded failure
+  `goto`; see [Failure handling](#failure-handling-on_failure). Routing rules
+  are never evaluated for a failed step.
 
 ### `.Steps.<id>.JSON` and template access
 
@@ -369,13 +430,18 @@ creating run artifacts.
 
 ### Failure, privacy, and logs
 
-- A JSON output that fails parsing or validation fails the step immediately
-  (fail-fast): the following steps are not executed, the run ends `failed` with
-  that `failed_step`, and `alurai run` exits with code `1`. There is no retry.
-- With `-save-output`, the four step artifact files are still written for the
-  failed step; `NN_<id>.output.txt` contains the raw invalid output for local
-  diagnosis. Without `-save-output`, no artifacts or `.alurai/runs/` folder are
-  created.
+- Without `-save-output`, no artifacts or `.alurai/runs/` folder are created.
+- A JSON output that fails parsing or validation fails the step attempt. By
+  default (no `on_failure`) this is fail-fast: following steps are not executed,
+  the run ends `failed` with that `failed_step`, and `alurai run` exits with code
+  `1`. If the effective `on_failure` policy allows retries, the same step
+  execution is retried up to `max_attempts`; after retries are exhausted, the
+  configured action (`abort` default, or `goto`) runs. Failure handling never
+  evaluates `route`. See [Failure handling](#failure-handling-on_failure).
+- With `-save-output`, the four step artifact files are still written for each
+  failed attempt; `NN_<id>.output.txt` (or `NN_<id>.attempt-N.output.txt`)
+  contains the raw invalid output for local diagnosis. Without `-save-output`,
+  no artifacts or `.alurai/runs/` folder are created.
 - Validation errors name the step context, the root or declared schema field
   path, and the reason (for example `step #2 "qa": invalid JSON output: missing
   required field "verdict"`). They never include the raw output, JSON
@@ -537,8 +603,11 @@ An unguarded `{{ .Loop.Outcome.feedback }}` fails safely during `validate`.
   QA rejects, implement reworks, QA passes, security rejects, implement reworks
   again, QA runs again, then security runs again.
 - Step failure (harness error, timeout, cancellation, empty output, or invalid
-  JSON output) remains fail-fast: routes are not evaluated, there is no retry,
-  and following steps do not run.
+  JSON output) never evaluates `route` entries. Without `on_failure` the run
+  fails fast; with `on_failure` the effective failure policy may retry or jump
+  to another step under its own bounds (see
+  [Failure handling](#failure-handling-on_failure)). Cancellation never retries
+  or jumps.
 
 ### Attempts, artifacts, `run.json`, report, and privacy
 
@@ -568,13 +637,232 @@ recorded separately in order:
 ### Safety limits
 
 `route` supports only backward jumps to earlier steps with exact value
-conditions. It does not provide `type: shell`, retries for execution failures,
-forward/free `goto`, conditions that reference other steps' outputs, OR
-conditions or expressions, parallel review, or human approval gates. Schema
-validation checks shape/types/enum only and does **not** sanitize string
-content: `feedback` and other required fields are untrusted model data and can
-contain prompt injection. Keep rework prompts guarded, limit `max_rounds`, and
-treat reviewer verdicts as model claims rather than security guarantees.
+conditions. It does not provide `type: shell`, forward/free `goto`, conditions
+that reference other steps' outputs, OR conditions or expressions, parallel
+review, or human approval gates. Retries and failure jumps are not part of
+`route`; configure them separately with
+[`on_failure`](#failure-handling-on_failure). Schema validation checks
+shape/types/enum only and does **not** sanitize string content: `feedback` and
+other required fields are untrusted model data and can contain prompt injection.
+Keep rework prompts guarded, limit `max_rounds`, and treat reviewer verdicts as
+model claims rather than security guarantees.
+
+## Per-step skill files (`prompt_file`)
+
+Keep each step's instructions in its own file (for example
+`.alurai/skills/<step-id>/SKILL.md`) and reference it with `prompt_file`
+instead of inlining a large `prompt` block:
+
+```yaml
+name: skill-files
+steps:
+  - id: plan
+    prompt_file: .alurai/skills/plan/SKILL.md
+  - id: implement
+    prompt_file: .alurai/skills/implement/SKILL.md
+```
+
+Rules:
+
+- `prompt` and `prompt_file` are mutually exclusive; every step must set
+  exactly one. Setting both (even with an empty value), setting neither, or
+  setting `prompt_file` to an empty/whitespace-only value is rejected during
+  `validate` and `run`.
+- The path resolves against the **project root**, identical to
+  `{{ .File "path" }}`: `-dir` for `run`, the current working directory for
+  `validate`. The flow file's own directory is never used as the root for a
+  relative path. Absolute paths and paths with `..` are allowed (there is no
+  sandbox; flows are trusted configuration).
+- The referenced file must be a regular readable file of at most **1 MiB
+  (1,048,576 bytes)**, checked on the same open handle as the bounded read
+  (FIFOs, sockets, devices, directories, and oversized files are rejected).
+  Symlinks are followed to their final target. The path is explicit; there is
+  no auto-discovery or globbing.
+- File content is used as the prompt **template source** and is rendered with
+  Go `text/template` (`missingkey=error`) just like an inline `prompt`. It can
+  use `.Input`, `.Steps.<id>.Output`, `.Steps.<id>.JSON.<required-field>`,
+  `.Loop.*`, `.Failure.*`, and `{{ .File "path" }}`; `{{ .File }}` includes
+  inside the skill file are read relative to the same project root. Unlike
+  `.File` includes (which are literal data and not re-evaluated), the
+  `prompt_file` content itself is evaluated as the template.
+- `validate` loads and dry-run renders every `prompt_file` offline (using
+  deterministic sample values and zero `.Loop`/`.Failure` contexts) before any
+  run is created; a missing, unreadable, non-regular, oversized, or invalid
+  template/file reference fails validation without calling a harness/model or
+  writing `.alurai/runs/`.
+- `run` reads the skill file again when each attempt starts (including retries
+  and loop re-entries), so the latest valid file content is used. If the file is
+  deleted, becomes non-regular/unreadable, grows over the limit, or becomes an
+  invalid template before an attempt renders, that attempt fails before the
+  harness is called. Prompt loading/rendering errors are **not retried** by
+  `on_failure` (they are deterministic prompt errors), though a configured
+  failure `goto` still applies after retries are exhausted; cancellation always
+  wins.
+- With `-save-output`, `NN_<id>.prompt.txt` (or the `.attempt-N` variant)
+  contains the fully rendered prompt including skill template output. The
+  `flow.yaml` snapshot stores the original `prompt_file` path, not the skill
+  file bytes; skill files are not separately snapshotted, so keep them under
+  version control and treat saved prompts as sensitive local data.
+- These are Alurai **step prompt files**, not OpenCode-native skills. OpenCode
+  native skills live in `.opencode/skills/<id>/SKILL.md` (or global
+  `~/.config/opencode/skills/`) and are discovered/loaded by the harness/model
+  via OpenCode's `skill` tool. `prompt_file` is deterministic prompt input
+  owned by the flow.
+
+## Failure handling (`on_failure`)
+
+`on_failure` is optional at flow level (default policy for every step) and at
+step level (replaces the flow-level policy entirely for that step). Omitting it
+keeps the original fail-fast behavior: one attempt, no retry, abort on failure.
+An empty step-level `on_failure: {}` explicitly replaces an inherited flow-level
+policy with the default (one attempt, abort).
+
+```yaml
+version: 1
+name: retry-and-recover
+on_failure:
+  retry:
+    max_attempts: 3        # total attempts including the first; 1 disables retry
+    delay: 2s              # wait before the first retry (default 0)
+    backoff: exponential   # fixed (default) or exponential
+    max_delay: 30s         # optional positive cap; must be >= delay when set
+steps:
+  - id: implement
+    prompt: |
+      {{- if .Failure.Step }}
+      Recover after {{ .Failure.Step }} failed on failure round {{ .Failure.Round }}:
+      {{ .Failure.Error }}
+      {{- else }}
+      Implement: {{ .Input }}
+      {{- end }}
+  - id: qa
+    prompt: "Review: {{ .Steps.implement.Output }}"
+    output:
+      format: json
+      schema:
+        required: [verdict, feedback]
+        properties:
+          verdict:
+            type: string
+            enum: [pass, fail]
+          feedback:
+            type: string
+    route:
+      - when: { verdict: fail }
+        goto: implement
+        max_rounds: 2
+    on_failure:
+      retry:
+        max_attempts: 2
+        delay: 1s
+      action: goto
+      goto: implement
+      max_rounds: 1
+```
+
+### `on_failure` fields and validation
+
+`on_failure` is a mapping with only `retry`, `action`, `goto`, and `max_rounds`.
+Unknown/duplicate YAML keys, wrong value types, and missing required fields are
+rejected by `validate` and `run` with the field path and YAML line/column.
+
+- `retry` (optional) is a mapping with `max_attempts` required (positive YAML
+  integer; total attempts including the first, so `1` means no retry) and
+  optional `delay` (Go duration string such as `"250ms"`, `"2s"`, `"1m"`;
+  default `0s`; may be zero, not negative), `backoff` (`fixed` default or
+  `exponential`), and `max_delay` (positive duration string; optional cap; must
+  be greater than or equal to `delay` when present). Durations are strings, not
+  bare numbers; arithmetic/overflow is capped. There is no jitter.
+- `action` (optional) is `abort` (default) or `goto`.
+- `goto` is required when `action: goto` and forbidden otherwise; it must be the
+  id of an existing step other than the current step. Failure jumps may target
+  an earlier or a later step (unlike `route`, which only allows earlier steps).
+- `max_rounds` is required when `action: goto` and forbidden otherwise; it must
+  be a positive YAML integer and bounds the number of failure jumps for that
+  step.
+- Flow-level `goto` inherits to every step without its own `on_failure`; the
+  target step itself must define a step-level `on_failure`, otherwise validation
+  rejects the inherited self-goto.
+- All `on_failure` configuration (flow-level and step-level) is validated in a
+  pre-pass before prompts are rendered and before any `prompt_file`/`.File` is
+  read. Invalid configuration fails `validate` and `run` before a run is
+  created, the harness is called, or `.alurai/runs/` is written.
+
+### Retry execution semantics
+
+- Each attempt is recorded separately (artifacts `NN_<id>.*` for attempt 1,
+  `NN_<id>.attempt-N.*` for later attempts; separate `run.json` entries).
+  `max_attempts` applies per step execution: re-entering a step via `route` or a
+  failure `goto` starts a fresh retry budget.
+- Each attempt gets its own per-step timeout (when `-timeout` is set) and fresh
+  rendered prompt. A retry re-runs the whole step execution; Alurai never
+  resumes partial model output. Side-effecting steps should be written
+  idempotent or kept after validation.
+- Retryable failures: harness/execution errors (provider error, non-zero exit,
+  parse error), per-step timeout, empty agent output, and validated JSON output
+  failures. Non-retryable: prompt loading/rendering errors (`prompt_file` or
+  `.File` missing/invalid/template errors), run cancellation/context
+  cancellation, artifact/store write errors, and configuration errors (the
+  latter fail before a run). Cancellation always stops immediately, including
+  while waiting between retries.
+- Delay before retry number `k` (1-based) is `delay` for `fixed`, and
+  `delay * 2^(k-1)` for `exponential`, capped by `max_delay` when set. A zero
+  delay retries immediately. Waiting uses the run context and stops on
+  cancellation.
+- Intermediate failed attempts log `step failed; retrying` at WARN with safe
+  error/metadata (`retry_attempt`, `next_retry_attempt`, `max_attempts`,
+  `retry_in_ms`), never raw output/stderr/prompt content. If a retry succeeds the
+  run continues successfully and no ERROR is logged; the `steps:` report line
+  and `run.json` still show the failed attempts. Exhausted retries proceed to
+  the configured action (abort or goto).
+
+### Failure action and `.Failure` template context
+
+- `action: abort` (default) finishes the run `failed` immediately after the last
+  failed attempt: no following step runs, `failed_step` names the step, the
+  deterministic failure report is printed, and the exit code is `1`.
+- `action: goto` (after retries are exhausted or for a non-retryable failure)
+  increments a per-step failure counter and jumps to `goto` while the counter is
+  at most `max_rounds`. Each step has its own counter that persists for the whole
+  run (it is not reset by jumps or loops), so failure loops are bounded. On the
+  jump, `.Failure` is set to the triggering failure and execution continues
+  sequentially from the target (steps between are skipped until reached; a
+  forward target skips intermediate steps). A successful recovery can complete
+  the run with status `succeeded` even though earlier attempts in `steps:` and
+  `run.json` are recorded `failed`.
+- When the first failure jump allowed by `max_rounds` has already been used and
+  the step fails again, the run fails immediately with a safe error such as
+  `step #2 "qa": on_failure goto "implement" exceeded max_rounds (1)`. The target
+  and later steps do not run; the failed attempt stays recorded `failed`;
+  `failed_step` names the failing step; routes are never evaluated on a failed
+  step.
+- `.Failure.Step` is the failed step id, `.Failure.Round` is the 1-based failure
+  jump count for that step, and `.Failure.Error` is the **log-safe** error
+  message (`ErrorForLog`: no raw model output, validated field values, JSON
+  snippets, or OpenCode stderr tail). `.Failure` persists for following steps
+  until the next failure jump replaces it; before any failure jump it is the
+  zero value (`Step=""`, `Round=0`, `Error=""`). Validate dry-runs with that
+  zero value, so guard recovery blocks with `{{ if .Failure.Step }}` when a
+  non-recovery path should not see recovery text.
+- Allowed template access is `.Failure.Step`, `.Failure.Round`, and
+  `.Failure.Error` only. Printing/aliasing/iterating the whole `.Failure`
+  object, indexing it, unknown fields, chained access, and access through
+  aliases/variables are rejected fail-closed. `.Failure.Error` may still contain
+  model/provider error text (for example a provider message) as part of the
+  log-safe error, so treat it as untrusted data and do not log/echo secrets
+  through it.
+- Failure jump counters are per step; route counters are per route entry; both
+  persist for the run. `.Failure` is independent from `.Loop`; a failure jump
+  does not change `.Loop`, and a successful `route` jump does not change
+  `.Failure`.
+- With `-save-output`, `run.json` attempt entries include additive
+  `retry_attempt` (1-based attempt within the current execution), `failure_from`
+  (`.Failure.Step` at attempt start), and `failure_round` (`.Failure.Round` at
+  attempt start), in addition to existing `attempt`, `loop_from`, and
+  `loop_round`. Logs include the same safe metadata.
+- Not supported: `continue`/skip-on-failure, retry conditions/error-type
+  expressions, jitter, per-step timeout overrides, parallel steps, or running
+  routes after failure.
 
 ## Including files in prompts (`.File`)
 
@@ -599,8 +887,9 @@ steps:
 
 Details:
 
-- `.File` is only interpreted inside `steps[].prompt`. Other fields (`name`,
-  `id`, `agent`, `model`, etc.) are plain strings and are not templates.
+- `.File` is only interpreted inside step prompt templates (`steps[].prompt` or
+  the template loaded by `steps[].prompt_file`). Other fields (`name`, `id`,
+  `agent`, `model`, etc.) are plain strings and are not templates.
 - The argument must be a single non-empty string literal path, called directly
   as `{{ .File "path" }}`. Forms such as `{{ .File }}`, `{{ .File "" }}`,
   `{{ .File .Input }}`, `{{ .File.X }}`, `{{ .File "a" "b" }}`, or access
@@ -647,24 +936,30 @@ Details:
 
 - YAML is decoded strictly: unknown fields are rejected; only one YAML document
   is allowed.
-- `output` contracts and `route` configuration (format, schema subset,
-  `required`, `enum`, `when`, `goto`, `max_rounds`, duplicate YAML keys, unknown
-  YAML fields, and field names) are validated with step context and YAML
-  line/column locations. Route validation runs in a pre-pass before prompts are
-  rendered or `.File` references are read. Validation errors make both
-  `validate` and `run` exit with code `1`; `run` fails before creating a run or
-  calling the harness.
-- `validate` dry-run renders every step prompt with sample JSON values for
-  required fields of previous steps and the zero `.Loop` context, and rejects
-  invalid `.JSON`/`.Loop` references (optional/undeclared fields, steps without
-  contracts, self/forward references, whole-object access, and dynamic keys) as
-  well as invalid `.File` uses, without calling OpenCode or a model and without
-  creating run artifacts.
-- `validate` reads and checks every file referenced by `.File` in every step,
-  without calling OpenCode or a model and without creating run artifacts. It
-  uses the current working directory as the project root for relative paths.
-- `validate` does **not** check whether `agent`/`model` exist in OpenCode, and
-  does not check permissions. Those are only discovered during `run`.
+- `output` contracts, `route` configuration, and `on_failure` policies
+  (format/schema subset/`required`/`enum`, `when`/`goto`/`max_rounds`,
+  `retry`/`max_attempts`/`delay`/`backoff`/`max_delay`,
+  `action`/`goto`/`max_rounds`, duplicate YAML keys, unknown YAML fields, and
+  field names) are validated with step context and YAML line/column locations.
+  All of these configuration pre-passes run before prompts are rendered or any
+  `prompt_file`/`.File` is read. Validation errors make both `validate` and
+  `run` exit with code `1`; `run` fails before creating a run or calling the
+  harness.
+- `prompt` versus `prompt_file` is validated (exactly one, non-empty, no both).
+- `validate` dry-run renders every step prompt (inline or loaded from
+  `prompt_file`) with sample JSON values for required fields of previous steps
+  and zero `.Loop`/`.Failure` contexts, and rejects invalid
+  `.JSON`/`.Loop`/`.Failure` references (optional/undeclared fields, steps
+  without contracts, self/forward references, whole-object access, aliasing,
+  dynamic keys) as well as invalid `.File`/`prompt_file` uses, without calling
+  OpenCode or a model and without creating run artifacts.
+- `validate` reads and checks every file referenced by `.File` or `prompt_file`
+  in every step, without calling OpenCode or a model and without creating run
+  artifacts. It uses the current working directory as the project root for
+  relative paths; `run` uses `-dir` and reads them again per attempt.
+- `validate` does **not** check whether `agent`/`model` exist in OpenCode,
+  whether retries will be needed, or permissions. Those are only discovered
+  during `run`.
 - If `agent`/`model` are omitted, OpenCode uses its configured default agent and
   model. Only set them when you know they exist in your OpenCode environment.
 

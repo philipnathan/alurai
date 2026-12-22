@@ -45,17 +45,20 @@ func TestRecordStepAttemptFilesAndAdditiveFields(t *testing.T) {
 	}
 
 	rec2 := engine.StepRecord{
-		Index:      2,
-		ID:         "implement",
-		Type:       "agent",
-		Status:     engine.StatusSucceeded,
-		Attempts:   1,
-		Attempt:    2,
-		LoopFrom:   "qa",
-		LoopRound:  1,
-		StartedAt:  now.Add(2 * time.Second),
-		FinishedAt: now.Add(3 * time.Second),
-		DurationMS: 1000,
+		Index:        2,
+		ID:           "implement",
+		Type:         "agent",
+		Status:       engine.StatusSucceeded,
+		Attempts:     1,
+		Attempt:      2,
+		RetryAttempt: 2,
+		LoopFrom:     "qa",
+		LoopRound:    1,
+		FailureFrom:  "security",
+		FailureRound: 1,
+		StartedAt:    now.Add(2 * time.Second),
+		FinishedAt:   now.Add(3 * time.Second),
+		DurationMS:   1000,
 	}
 	art2 := engine.StepArtifacts{
 		Prompt: []byte("attempt-2-prompt"),
@@ -103,6 +106,12 @@ func TestRecordStepAttemptFilesAndAdditiveFields(t *testing.T) {
 	}
 	if s2.Attempt != 2 || s2.LoopFrom != "qa" || s2.LoopRound != 1 || s2.Attempts != 1 {
 		t.Errorf("attempt 2 fields = attempt %d loop %q/%d attempts %d", s2.Attempt, s2.LoopFrom, s2.LoopRound, s2.Attempts)
+	}
+	if s1.RetryAttempt != 0 || s1.FailureFrom != "" || s1.FailureRound != 0 {
+		t.Errorf("attempt 1 additive failure/retry fields = %+v", s1)
+	}
+	if s2.RetryAttempt != 2 || s2.FailureFrom != "security" || s2.FailureRound != 1 {
+		t.Errorf("attempt 2 additive failure/retry fields = %+v", s2)
 	}
 	if s1.Index != 2 || s2.Index != 2 || s1.ID != "implement" || s2.ID != "implement" {
 		t.Errorf("index/id mismatch: %+v / %+v", s1, s2)

@@ -138,11 +138,14 @@ the CLI flags documented in [CLI reference](07-cli-reference.md):
    omits `-input`).
 4. Alurai's deterministic engine validates the flow and runs each step
    sequentially. The plugin is unchanged and calls the same `alurai run`
-   engine, so flows with bounded `route` loops and `.Loop` prompt context work
-   in `/run-flow` mode with the same validation, `max_rounds`, per-attempt
-   artifacts, `run.json` fields, and privacy rules as terminal runs (see
-   [Write flows](02-writing-flows.md#bounded-routing-and-loops-route)). In this
-   mode the OpenCode harness uses `opencode api` to:
+   engine, so flows with bounded `route` loops/`.Loop`, per-step
+   `prompt_file`/skill templates, and `on_failure` retry/failure `goto`/
+   `.Failure` work in `/run-flow` mode with the same validation, bounds,
+   per-attempt artifacts, `run.json` fields, and privacy rules as terminal runs
+   (see [Write flows](02-writing-flows.md#bounded-routing-and-loops-route),
+   [Per-step skill files](02-writing-flows.md#per-step-skill-files-prompt_file),
+   and [Failure handling](02-writing-flows.md#failure-handling-on_failure)). In
+   this mode the OpenCode harness uses `opencode api` to:
    - create a native child session with `parentID` = the chat session and title
      `Alurai: <step-id>` (each step appears in OpenCode's Subagents panel),
    - prompt the child session, then poll `GET /api/session/{id}` with backoff
@@ -150,17 +153,19 @@ the CLI flags documented in [CLI reference](07-cli-reference.md):
      experimental `/wait` endpoint is not used),
    - fetch every page of `GET /api/session/{id}/message` (following
      `cursor.next`), extract assistant text and tool errors, then continue to
-     the next step. Failure stops the run immediately (fail-fast); cancellation
-     calls the child session's `/interrupt` endpoint.
+     the next step. Step failure follows the flow's effective `on_failure`
+     policy (default fail-fast: stop immediately); cancellation calls the child
+     session's `/interrupt` endpoint and never retries or jumps.
 5. The plugin returns Alurai's stdout report plus `exit_code`; on failure it also
    includes stderr (progress, and `detail:` only when artifacts were saved). The
    current agent replies with that tool content.
-6. With `--save-output`, artifacts, `run.json`, `flow.yaml` snapshot, and
-   `alurai.log.jsonl` are written to `<project>/.alurai/runs/<run-id>/`. For
-   child-session steps, `NN_<id>.events.ndjson` holds the collected OpenCode
-   session messages as JSON lines, and `session_id` in `run.json` is the native
-   child session ID. Without the flag, the report says `artifacts: not saved`
-   and no run directory is created.
+6. With `--save-output`, artifacts, `run.json`, `flow.yaml` snapshot,
+   `alurai.log.jsonl`, and rendered skill/prompt content are written to
+   `<project>/.alurai/runs/<run-id>/`. For child-session steps,
+   `NN_<id>.events.ndjson` holds the collected OpenCode session messages as JSON
+   lines, and `session_id` in `run.json` is the native child session ID. Without
+   the flag, the report says `artifacts: not saved` and no run directory is
+   created.
 
 ## Notes and limitations
 
@@ -176,12 +181,13 @@ the CLI flags documented in [CLI reference](07-cli-reference.md):
 - The plugin binds the **flow path** you selected, not a snapshot of its
   contents. If the file changes between `/run-flow` and the tool executing (for
   example a model with write permission edits it), the new contents run. Treat
-  flow files like code/configuration: they execute with your OpenCode
-  permissions. Paths outside the project and symlinks are followed; with
-  `--save-output` the complete selected flow file is copied into the run
-  snapshot, and the absolute path appears in `run.json` and the logs (the chat
-  report itself still prints only `flow: <name>`). There is no flow path
-  sandbox.
+  flow files and referenced `prompt_file`/skill/`.File` files like
+  code/configuration: they execute/are read with your OpenCode permissions, and
+  `prompt_file`/`.File` files are read again per attempt. Paths outside the
+  project and symlinks are followed; with `--save-output` the complete selected
+  flow file is copied into the run snapshot, and the absolute path appears in
+  `run.json` and the logs (the chat report itself still prints only
+  `flow: <name>`). There is no flow path sandbox.
 - Saved runs are never cleaned up automatically; delete old
   `.alurai/runs/<run-id>/` folders yourself when you no longer need them.
 - After `/run-flow`, your session keeps its current agent and sticks to normal

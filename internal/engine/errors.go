@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"context"
 	"errors"
 	"fmt"
 
@@ -17,6 +18,46 @@ var (
 	// validation and the executor registry share the same error class.
 	ErrUnsupportedStepType = flow.ErrUnsupportedStepType
 )
+
+// PromptError marks a prompt loading or rendering failure (for example a
+// missing prompt_file or .File include, an invalid template, or a disconnected
+// template value). Prompt preparation errors are deterministic for the same
+// flow/repository state and are never retried automatically.
+type PromptError struct {
+	Err error
+}
+
+func (e *PromptError) Error() string {
+	if e == nil || e.Err == nil {
+		return "prompt error"
+	}
+	return e.Err.Error()
+}
+
+func (e *PromptError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.Err
+}
+
+// isRetryableStepError reports whether retrying the same step execution can
+// plausibly recover from err. Cancellation and prompt preparation failures are
+// never retryable; harness errors, timeouts, empty output, and output-contract
+// validation failures are retryable (bounded by the effective retry policy).
+func isRetryableStepError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.Canceled) {
+		return false
+	}
+	var pe *PromptError
+	if errors.As(err, &pe) {
+		return false
+	}
+	return true
+}
 
 // LogError is implemented by errors whose full message contains details that
 // must not be written to logs (for example stderr tails or raw NDJSON snippets).

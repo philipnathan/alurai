@@ -24,31 +24,45 @@
   `/run-flow` child-session mode, sessions are intentionally visible as
   subagents and their IDs are stored in `run.json` when `--save-output` is used.
 
-## File includes (`.File`) and repository rules
+## File includes (`.File`, `prompt_file`) and repository rules
 
-`{{ .File "path" }}` in `steps[].prompt` reads only paths explicitly written in
-the flow. There is no auto-discovery, globbing, or scanning of `docs/*.md`, and
-the content is inserted as literal data that is never evaluated again as a
-template. Relative paths resolve against the project root: `-dir` for `run`
-and the current working directory for `validate`; absolute paths and paths with
-`..` are allowed. Each file must be a regular readable file of at most 1 MiB
-(1,048,576 bytes).
+`{{ .File "path" }}` in a step prompt template and `prompt_file: path` on a
+step are the two explicitly configured file inputs. There is no auto-discovery,
+globbing, or scanning of `docs/*.md`. `.File` content is inserted as literal
+data that is never evaluated again as a template, while `prompt_file` content
+is used as the step's prompt template and is rendered with `text/template`
+(including `.File`). `prompt` and `prompt_file` are mutually exclusive on a
+step. Relative paths for both resolve against the project root: `-dir` for
+`run` and the current working directory for `validate`; absolute paths and
+paths with `..` are allowed. Each file must be a regular readable file of at
+most 1 MiB (1,048,576 bytes) and is checked on the same open handle as the
+bounded read.
 
 - Flows are trusted configuration equivalent to scripts: a flow can reference
   any file the Alurai process can read (including absolute paths and `..`) and
-  send its content to the model. Review flow files from PRs/branches before
-  running them, and do not use untrusted flows in CI with production secrets.
-- With `-save-output`, the rendered prompt containing the file content is stored
-  in `.alurai/runs/<run-id>/NN_<id>.prompt.txt`. Treat `.alurai/runs/` as
-  sensitive local data and do not commit it (add `.alurai/runs/` to
-  `.gitignore`). `alurai.log.jsonl` never contains prompt or file content.
-- The content is data for the template engine but still text for the model:
-  untrusted repo content can act as indirect prompt injection. Only include
-  files you trust and keep OpenCode tool permissions (`allow`/`deny`) tight.
+  send its content to the model. Review flow files and step skill files from
+  PRs/branches before running them, and do not use untrusted flows in CI with
+  production secrets.
+- With `-save-output`, the rendered prompt (including `.File` content and the
+  rendered `prompt_file` template) is stored in
+  `.alurai/runs/<run-id>/NN_<id>.prompt.txt` (or `.attempt-N.prompt.txt`). Treat
+  `.alurai/runs/` as sensitive local data and do not commit it (add
+  `.alurai/runs/` to `.gitignore`). `alurai.log.jsonl` never contains prompt or
+  file content. The `flow.yaml` snapshot records the `prompt_file` path but not
+  the skill file's bytes; prompt/skill files are read again each attempt.
+- The content is data for the template engine (or template source for
+  `prompt_file`) but still text for the model: untrusted repo content can act
+  as indirect prompt injection. Only include files you trust and keep OpenCode
+  tool permissions (`allow`/`deny`) tight.
 - Rules that must always apply to every OpenCode session (not just one flow
   step) are still best configured through OpenCode's instructions mechanism
-  (for example `AGENTS.md` / OpenCode instruction configuration). `.File` is an
-  explicit per-step include, not a repo-wide rule engine.
+  (for example `AGENTS.md` / OpenCode instruction configuration). `.File` and
+  `prompt_file` are explicit per-step inputs, not a repo-wide rule engine.
+- A missing/unreadable/non-regular/oversized `prompt_file` or an invalid
+  template inside it fails validation offline and, at runtime, fails that
+  attempt before the harness is called. Prompt/file/template errors are not
+  retried by `on_failure` (a configured failure `goto` still applies after
+  retries are exhausted); cancellation always stops immediately.
 
 ## Validated JSON output (`.JSON`) and untrusted model data
 
@@ -69,27 +83,33 @@ claim, not a security guarantee. Treat all model output as untrusted data.
 - Strict parsing rejects prose, markdown code fences, trailing content, a
   second JSON value, broken/empty output, root non-objects, duplicate keys,
   undeclared fields, missing required fields, type mismatches, and invalid
-  enum values. There is no coercion, extraction, repair, or automatic retry.
+  enum values. There is no coercion, extraction, or repair; a failed step
+  attempt may still be retried or routed only when the effective `on_failure`
+  policy says so (default is fail-fast, no retry).
 - Alurai never adds JSON instructions to prompts; write them in the flow.
-- On validation failure the step fails fast (no following steps, exit code `1`,
-  run `failed` with `failed_step`). Error messages contain the step context,
-  root or **declared** schema field path, and reason, but never raw output,
-  JSON snippets, field values, actual types, or undeclared field names. This
-  applies to stderr, the failure report, `run.json`, and `alurai.log.jsonl`.
-- With `-save-output`, the four artifact files for a failed step are still
-  written and `NN_<id>.output.txt` keeps the raw invalid output for local
-  diagnosis; without `-save-output`, nothing is written under `.alurai/runs/`.
+- On validation failure the step attempt fails (no route evaluation). Without
+  an `on_failure` retry/goto, the run fails fast: no following step runs, exit
+  code `1`, run `failed` with `failed_step`. Error messages contain the step
+  context, root or **declared** schema field path, and reason, but never raw
+  output, JSON snippets, field values, actual types, or undeclared field names.
+  This applies to stderr, the failure report, `run.json`, `.Failure.Error`, and
+  `alurai.log.jsonl`.
+- With `-save-output`, the four artifact files for every failed attempt are
+  still written and `NN_<id>.output.txt` (or `.attempt-N.output.txt`) keeps the
+  raw invalid output for local diagnosis; without `-save-output`, nothing is
+  written under `.alurai/runs/`.
 - Substituted `.JSON` values appear in later prompts, `NN_<id>.prompt.txt`
   artifacts, terminal-mode process argv, and possibly the success report (which
   still prints the last step's output). Treat prompts, reports, and saved
   artifacts as sensitive local data.
 - `alurai validate` validates output contracts, `route` configuration, and
-  dry-runs `.JSON`/`.Loop` templates using deterministic sample values (`enum`
-  first value, `string` `"x"`, `number`/`integer` `0`, `boolean` `false`;
-  optional fields excluded) and the zero loop context (`From=""`, `Round=0`,
-  empty `Outcome`). It stays offline: no model/OpenCode call and no
-  `.alurai/runs/` creation. Route configuration is validated before `.File`
-  references are read.
+  `on_failure` policies, and dry-runs `.JSON`/`.Loop`/`.Failure` templates using
+  deterministic sample values (`enum` first value, `string` `"x"`,
+  `number`/`integer` `0`, `boolean` `false`; optional fields excluded) and the
+  zero loop/failure contexts (`Loop.From=""`, `Loop.Round=0`, empty `Outcome`;
+  `Failure.Step=""`, `Failure.Round=0`, `Failure.Error=""`). It stays offline:
+  no model/OpenCode call and no `.alurai/runs/` creation. Route and `on_failure`
+  configuration is validated before any `prompt_file`/`.File` is read.
 
 ## Bounded routing/loops and untrusted feedback
 
@@ -120,8 +140,10 @@ to an earlier step when validated fields match (`when`), bounded by
   target/following step runs, and no route/feedback values appear in logs,
   errors, or metadata. Execution is sequential after a jump, so after a security
   rework QA runs again before security runs again.
-- Step failures (harness error, timeout, cancellation, empty output, invalid
-  JSON) remain fail-fast: routes are not evaluated and there is no retry.
+- Step failures never evaluate `route`; by default (no `on_failure`) they are
+  fail-fast. With `on_failure`, bounded retries run first, then `abort` or a
+  bounded failure `goto` (see `Failure handling` below). Cancellation never
+  retries or jumps.
 - Feedback and other required JSON fields are **not sanitized**: schema
   validation checks shape/types/enum only. Reviewer output can contain prompt
   injection or control characters. Treat it as untrusted data, keep rework
@@ -129,17 +151,47 @@ to an earlier step when validated fields match (`when`), bounded by
   security guarantee.
 - With `-save-output`, each attempt has separate artifacts
   (`NN_<id>.*` for attempt 1, `NN_<id>.attempt-N.*` for later attempts) and its
-  own `run.json` entry with additive `attempt`, `loop_from`, and `loop_round`
-  fields. Logs contain only operational metadata (`step_id`, `step_index`,
-  `attempt`, `loop_from`, `loop_round`, `route_index`, `target`, `round`,
-  `max_rounds`) and never prompts, feedback, JSON values, raw output, NDJSON, or
-  stderr. Prompt/output artifacts and the success report `output:` can still
-  contain sensitive model data; loops may create multiple such local copies.
-  New run directories use owner-only `0700` permissions and run files `0600`.
-- Not included: `type: shell`, retries for execution failures, forward/free
-  `goto`, conditions referencing other steps, OR conditions, human approval
+  own `run.json` entry with additive `attempt`, `retry_attempt`, `loop_from`,
+  `loop_round`, `failure_from`, and `failure_round` fields. Logs contain only
+  operational metadata (`step_id`, `step_index`, `attempt`, `retry_attempt`,
+  `loop_from`, `loop_round`, `failure_from`, `failure_round`, `route_index`,
+  `target`, `round`, `max_rounds`, `failure_target`, `failure_round`,
+  `max_attempts`, `retry_in_ms`) and never prompts, feedback, JSON values, raw
+  output, NDJSON, or stderr. Prompt/output artifacts and the success report
+  `output:` can still contain sensitive model data; loops/retries may create
+  multiple such local copies. New run directories use owner-only `0700`
+  permissions and run files `0600`.
+- Not included: `type: shell`, `continue`/skip-on-failure, retry
+  conditions/error-type expressions, backoff jitter, per-step timeout
+  overrides, conditions referencing other steps, OR conditions, human approval
   gates, full JSON Schema, nested objects/arrays, coercion, and automatic
   extraction.
+
+## Failure handling (`on_failure`) safety notes
+
+- `on_failure.retry` retries a failed step attempt up to `max_attempts` (total
+  attempts including the first) with `delay`, `backoff: fixed|exponential`, and
+  optional `max_delay`. Retryable errors are harness/execution errors, step
+  timeouts, empty output, and validated JSON output failures. Prompt/file/
+  template errors, cancellation, and artifact/store write errors are not
+  retried; cancellation also stops an in-progress retry delay.
+- A retry re-runs the whole step execution after a fresh prompt render and fresh
+  timeout. Keep side-effecting steps idempotent or place them after validation;
+  prompts, outputs, and retried attempts may create duplicate sensitive local
+  artifacts.
+- `on_failure.action: abort` (default) fails the run after the last attempt.
+  `action: goto` jumps to another step at most `max_rounds` times; unlike
+  `route`, the target may be earlier or later (not the current step), and a
+  flow-level `goto` cannot be inherited by its own target step (that step must
+  define its own `on_failure`). Failure jump counters persist for the run and
+  exceed-limit errors include only safe step/target/limit metadata.
+- `.Failure.Step`, `.Failure.Round`, and `.Failure.Error` are the only allowed
+  `.Failure` template accesses; whole-object printing/aliasing/indexing/range,
+  unknown fields, and chains are rejected fail-closed. `.Failure.Error` is the
+  log-safe error (no raw output/field values/JSON snippets/stderr tail), but it
+  can still contain model/provider error messages; treat it as untrusted data.
+  Validate dry-runs with the zero failure context, so guard recovery blocks
+  with `{{ if .Failure.Step }}`.
 
 ## Troubleshooting
 
@@ -186,6 +238,11 @@ If `/run-flow` reports that `alurai` or the `alurai_run` tool is missing:
 | `error: flow file not found: "/.../x.yaml"` / `error: flow path "..." is a directory` / `is not a regular file` | The explicit positional file or `-flow` file failed. With `-flow` there is **no** default/global fallback; check the path (relative `-flow` resolves against `-dir`, positional against shell cwd) and that it is a readable regular file. No Alurai model call, step, or run folder was created |
 | `error: -flow cannot be combined with a positional flow file argument` / `error: -flow must not be empty` | Invalid usage (exit 2). Use either `-flow <path>` or positional `[flow.yaml]`, not both; give `-flow` a non-empty value |
 | `error: flow "..." is invalid: ...` | Fix the YAML per the rules; the error names the flow file path. Run `alurai validate -flow <path>` to check a selected flow offline |
+| `prompt and prompt_file are mutually exclusive` / `prompt is required (or set prompt_file)` / `prompt_file must not be empty` | Each step must set exactly one of inline `prompt` or `prompt_file` with a non-empty value. Remove the other field and provide a path/file |
+| `failed to load prompt file: prompt file "..." : file not found / is a directory / is not a regular file / is too large ...` | The step's `prompt_file` (for example `.alurai/skills/<id>/SKILL.md`) is missing, non-regular, unreadable, or over 1 MiB. Relative paths resolve from the project root (`-dir` for `run`, cwd for `validate`), not from the flow file's directory; check the path/permissions/size. Preflight fails before a run or model call |
+| `on_failure.retry.max_attempts: expected a positive integer` / `delay: expected a Go duration string` / `action: expected "abort" or "goto"` / `goto: ... references an unknown step` / `max_rounds ...` | Invalid `on_failure` configuration. Use `max_attempts` > 0, duration strings (`2s`, `500ms`), `action: abort|goto`, `goto` as another existing step id (not self), and `max_rounds` > 0 only with `action: goto`; `validate`/`run` reject this before prompts/files/runs |
+| `invalid use of .Failure: ...` | Only `.Failure.Step`, `.Failure.Round`, and `.Failure.Error` are allowed. Do not print/alias/index the whole `.Failure` object or use unknown fields/chains; guard recovery prompts with `{{ if .Failure.Step }}` because dry-run uses zero values |
+| `step #N "...": on_failure goto "..." exceeded max_rounds (N)` | The step failed again after its allowed failure jumps. The target and later steps did not run; the failed attempt remains recorded failed. Increase `max_rounds` or make recovery address the cause; `.Failure` error text is log-safe only |
 | `prompt file "docs/rules.md": file not found (resolved to "...")` | A `{{ .File "path" }}` reference does not exist. Check the path spelling and the resolution root: `-dir` for `run`, cwd for `validate`. Use an absolute path or a project-relative path as needed; no file was read or model called |
 | `prompt file "docs": is a directory, not a file` / `is not a regular file` | `.File` points to a directory, FIFO, device, socket, or other non-regular path. Reference a regular readable file; Alurai opens non-blocking and rejects non-regular files without hanging |
 | `prompt file "docs/secret.md": cannot be read: permission denied ...` | The Alurai process cannot read the referenced file. Fix OS permissions or choose another file; the error names the path and reason without including file content |
@@ -203,7 +260,7 @@ If `/run-flow` reports that `alurai` or the `alurai_run` tool is missing:
 | Symptom | Cause / fix |
 |---|---|
 | `error: step #N "...": opencode exited with code 1: Model unavailable: ...` | Model is unavailable or misspelled; check `opencode models` or omit `model` to use OpenCode's default |
-| `invalid JSON output: missing required field "verdict"` | The step's final output was valid JSON but omitted a field listed in `output.schema.required`. Make the prompt clearly ask for the required fields and JSON-only output; there is no automatic retry or repair |
+| `invalid JSON output: missing required field "verdict"` | The step's final output was valid JSON but omitted a field listed in `output.schema.required`. Make the prompt clearly ask for the required fields and JSON-only output. If `on_failure.retry` is configured the attempt may be retried (bounded); otherwise there is no automatic retry/repair (default fail-fast) |
 | `invalid JSON output at root: JSON object contains a field not declared by the output schema` | The model added an undeclared field. Ask for only the declared fields; unknown field names from the model are intentionally not echoed in the error |
 | `invalid JSON output at root: invalid JSON syntax` / `expected a single JSON object` / `unexpected trailing content after JSON object` | Output was prose, a markdown code fence, broken JSON, a second value, or not a JSON object. Strict parsing accepts only one trimmed JSON object; Alurai does not extract JSON from prose or fences |
 | `invalid JSON output at field "...": expected type ...` / `value is not one of the declared enum values` | The field had the wrong JSON type (no coercion; `null` and nested objects/arrays are invalid for primitive fields), a non-integral value for `integer`, or a string not in `enum`. Fix the prompt or schema declaration; the error never prints the model value |
@@ -215,7 +272,8 @@ If `/run-flow` reports that `alurai` or the `alurai_run` tool is missing:
 | `invalid use of .Loop: ...` | Template tried to print/alias/iterate whole `.Loop` or `.Loop.Outcome`, use a dynamic key, chain, or `with`/`range` over those objects. Use `.Loop.From`, `.Loop.Round`, `.Loop.Outcome.<required-field>`, or `index .Loop.Outcome "<literal>"` only |
 | `failed to render prompt: ... map has no entry for key "feedback"` | A prompt accessed `.Loop.Outcome.<field>` before any jump (zero loop during `validate`) or a field not exposed by the triggering schema. Guard rework branches with `{{ if .Loop.From }}` or `{{ if eq .Loop.From "qa" }}` |
 | `step #N "qa": route to "implement" exceeded max_rounds (N)` | The first matching route reached its `max_rounds` limit. The target and later steps did not run; the triggering step is recorded as succeeded and is reported as `failed_step`. Increase the bound or make the reviewer pass; errors never include feedback/field values |
-| Repeated step ids in report `steps:` / multiple `run.json` entries / `.attempt-N.*` files | Normal when a `route` loop jumps back. Each execution is a separate attempt with its own artifacts and `run.json` entry (`attempt`, `loop_from`, `loop_round`); attempt 1 keeps `NN_<id>.*` names and attempt N ≥ 2 uses `NN_<id>.attempt-N.*` |
+| Repeated step ids in report `steps:` / multiple `run.json` entries / `.attempt-N.*` files | Normal when a `route` loop jumps back, `on_failure` retries, or a failure `goto` re-enters a step. Each execution/attempt is recorded separately with its own artifacts and `run.json` entry (`attempt`, `retry_attempt`, `loop_from`, `loop_round`, `failure_from`, `failure_round`); attempt 1 keeps `NN_<id>.*` names and attempt N ≥ 2 uses `NN_<id>.attempt-N.*` |
+| `step failed; retrying` in the log / `status: succeeded` with `plan=failed` in `steps:` | A retryable attempt failed and `on_failure.retry` retried it; the attempt remains recorded failed while the later attempt succeeded and the run recovered. Prompt/file/template errors, cancellation, and artifact errors are not retried. Use `-log-level debug` and search `step failed; retrying`/`step failed; routing on failure` for retry/failure-jump metadata |
 | `failed to render prompt: template "prompt" execution failed at line ...` | A template expression failed at runtime (for example `range` over a scalar or a removed conversion method). The diagnostic is intentionally sanitized and never contains model field values; existing `.Steps` access and `missingkey=error` messages still work |
 | `invalid template expression: printing or passing the root template data is not allowed` | Root data printed or passed at top level or inside `if` (which does not rebind dot), such as `{{ . }}`, `printf "%v" .`, or aliasing the root, would dump validated JSON and loaded `.File` contents. Access `.Input`, `.Steps.<id>.Output`, `.Steps.<id>.JSON.<required-field>`, or `.File "path"` directly instead; contextual dot inside `with`/`range` (`{{ with .Input }}{{ . }}{{ end }}`, `{{ range .Steps }}{{ . }}{{ end }}`) is allowed |
 | `invalid JSON output at root: output is empty` | A step with an `output` contract produced empty/whitespace-only text. Without a contract the older `empty agent output` error applies |

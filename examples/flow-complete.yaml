@@ -2,16 +2,21 @@
 # Remove `agent` / `model` to use OpenCode's default agent and model, or set
 # them to values that exist in your OpenCode environment (see `opencode models`).
 #
+# Optional: put a step's prompt template in its own skill file with
+# `prompt_file:`. The path resolves from the project root (`-dir` for run, cwd
+# for validate), like `{{ .File "path" }}`. The file must be a regular readable
+# file of at most 1 MiB (1,048,576 bytes); its content is rendered as a Go
+# template, so it can use .Input, .Steps, .Loop, .Failure, and .File. Use
+# `prompt` and `prompt_file` exclusively, never both; there is no auto-discovery.
+#
 # Optional: include a repository rules file inside a prompt with:
 #   prompt: |
 #     Follow these rules:
 #     {{ .File "docs/rules.md" }}
-# Relative paths resolve from the project root (`-dir` for run, cwd for
-# validate); the file must be a regular readable file of at most 1 MiB
-# (1,048,576 bytes). Content is inserted literally and is not evaluated as a
-# template. Only paths written explicitly in the flow are read; there is no
-# auto-discovery. Rules that must always apply to every OpenCode session should
-# still be configured through OpenCode's instructions mechanism.
+# Content is inserted literally and is not evaluated as a template. Only paths
+# written explicitly in the flow are read. Rules that must always apply to
+# every OpenCode session should still be configured through OpenCode's
+# instructions mechanism.
 #
 # Optional: validate a step's final JSON answer with `output` and use the
 # declared required fields in later prompts via `.Steps.<id>.JSON.<field>`.
@@ -22,22 +27,39 @@
 # of jumps per route entry, and the target step reads the reviewer's feedback
 # through `.Loop.From`, `.Loop.Round`, and `.Loop.Outcome.<field>`. Guard the
 # rework branch so dry-run validation passes with the zero loop context.
+#
+# Optional: configure failure handling with `on_failure` at flow level (default
+# for every step) or step level (replaces the flow-level policy entirely).
+# `retry` retries a failed attempt up to `max_attempts` (including the first)
+# with `delay`, `backoff: fixed|exponential`, and optional `max_delay`. After
+# retries, `action: abort` fails the run (default); `action: goto` jumps to
+# another step at most `max_rounds` times and exposes `.Failure.Step`,
+# `.Failure.Round`, and `.Failure.Error`. Technical failures, timeouts, empty
+# output, and invalid JSON output retry; prompt/file/template errors and
+# cancellation do not.
 version: 1
 name: plan-implement-review
+on_failure:
+  retry:
+    max_attempts: 2
+    delay: 2s
+    backoff: exponential
+    max_delay: 10s
 steps:
   - id: plan
     type: agent
-    prompt: |
-      Draft a short numbered implementation plan for this request:
-      {{ .Input }}
-
-      Return only the plan.
+    prompt_file: skills/plan/SKILL.md
   - id: implement
     type: agent
     agent: build
     model: opencode-go/deepseek-v4.1-flash
     prompt: |
-      {{- if eq .Loop.From "qa" }}
+      {{- if .Failure.Step }}
+      {{ .Failure.Step }} failed technically (failure round {{ .Failure.Round }}):
+      {{ .Failure.Error }}
+
+      Recover safely and continue the implementation.
+      {{- else if eq .Loop.From "qa" }}
       QA rejected the previous implementation (QA rework round {{ .Loop.Round }}).
       Fix the following feedback without breaking existing changes:
 
@@ -71,7 +93,6 @@ steps:
     output:
       format: json
       schema:
-        type: object
         required: [verdict, feedback]
         properties:
           verdict:
@@ -100,7 +121,6 @@ steps:
     output:
       format: json
       schema:
-        type: object
         required: [verdict, feedback]
         properties:
           verdict:
@@ -113,6 +133,14 @@ steps:
           verdict: changes_requested
         goto: implement
         max_rounds: 2
+    on_failure:
+      retry:
+        max_attempts: 2
+        delay: 1s
+        backoff: fixed
+      action: goto
+      goto: implement
+      max_rounds: 1
   - id: report
     type: agent
     prompt: |

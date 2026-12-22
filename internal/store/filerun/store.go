@@ -57,27 +57,30 @@ type runState struct {
 }
 
 type stepState struct {
-	Index      int    `json:"index"`
-	ID         string `json:"id"`
-	Type       string `json:"type"`
-	Status     string `json:"status"`
-	Attempts   int    `json:"attempts"`
-	Attempt    int    `json:"attempt"`
-	LoopFrom   string `json:"loop_from"`
-	LoopRound  int    `json:"loop_round"`
-	Agent      string `json:"agent"`
-	Model      string `json:"model"`
-	SessionID  string `json:"session_id"`
-	ExitCode   int    `json:"exit_code"`
-	ToolErrors int    `json:"tool_errors"`
-	PromptFile string `json:"prompt_file"`
-	OutputFile string `json:"output_file"`
-	RawFile    string `json:"raw_file"`
-	StderrFile string `json:"stderr_file"`
-	StartedAt  string `json:"started_at"`
-	FinishedAt string `json:"finished_at"`
-	DurationMS int64  `json:"duration_ms"`
-	Error      string `json:"error"`
+	Index        int    `json:"index"`
+	ID           string `json:"id"`
+	Type         string `json:"type"`
+	Status       string `json:"status"`
+	Attempts     int    `json:"attempts"`
+	Attempt      int    `json:"attempt"`
+	RetryAttempt int    `json:"retry_attempt"`
+	LoopFrom     string `json:"loop_from"`
+	LoopRound    int    `json:"loop_round"`
+	FailureFrom  string `json:"failure_from"`
+	FailureRound int    `json:"failure_round"`
+	Agent        string `json:"agent"`
+	Model        string `json:"model"`
+	SessionID    string `json:"session_id"`
+	ExitCode     int    `json:"exit_code"`
+	ToolErrors   int    `json:"tool_errors"`
+	PromptFile   string `json:"prompt_file"`
+	OutputFile   string `json:"output_file"`
+	RawFile      string `json:"raw_file"`
+	StderrFile   string `json:"stderr_file"`
+	StartedAt    string `json:"started_at"`
+	FinishedAt   string `json:"finished_at"`
+	DurationMS   int64  `json:"duration_ms"`
+	Error        string `json:"error"`
 }
 
 func (s *Store) runsDir() string {
@@ -212,27 +215,30 @@ func (s *Store) RecordStep(runID string, rec engine.StepRecord, art engine.StepA
 	}
 
 	state.Steps = append(state.Steps, stepState{
-		Index:      rec.Index,
-		ID:         rec.ID,
-		Type:       rec.Type,
-		Status:     string(rec.Status),
-		Attempts:   rec.Attempts,
-		Attempt:    rec.Attempt,
-		LoopFrom:   rec.LoopFrom,
-		LoopRound:  rec.LoopRound,
-		Agent:      rec.Agent,
-		Model:      rec.Model,
-		SessionID:  rec.SessionID,
-		ExitCode:   rec.ExitCode,
-		ToolErrors: rec.ToolErrors,
-		PromptFile: promptFile,
-		OutputFile: outputFile,
-		RawFile:    rawFile,
-		StderrFile: stderrFile,
-		StartedAt:  formatTimestamp(rec.StartedAt),
-		FinishedAt: formatTimestamp(rec.FinishedAt),
-		DurationMS: rec.DurationMS,
-		Error:      rec.Error,
+		Index:        rec.Index,
+		ID:           rec.ID,
+		Type:         rec.Type,
+		Status:       string(rec.Status),
+		Attempts:     rec.Attempts,
+		Attempt:      rec.Attempt,
+		RetryAttempt: rec.RetryAttempt,
+		LoopFrom:     rec.LoopFrom,
+		LoopRound:    rec.LoopRound,
+		FailureFrom:  rec.FailureFrom,
+		FailureRound: rec.FailureRound,
+		Agent:        rec.Agent,
+		Model:        rec.Model,
+		SessionID:    rec.SessionID,
+		ExitCode:     rec.ExitCode,
+		ToolErrors:   rec.ToolErrors,
+		PromptFile:   promptFile,
+		OutputFile:   outputFile,
+		RawFile:      rawFile,
+		StderrFile:   stderrFile,
+		StartedAt:    formatTimestamp(rec.StartedAt),
+		FinishedAt:   formatTimestamp(rec.FinishedAt),
+		DurationMS:   rec.DurationMS,
+		Error:        rec.Error,
 	})
 	return s.writeState(dir, state)
 }

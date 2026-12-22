@@ -10,7 +10,8 @@ steps and runs them deterministically. It has two execution modes:
 | **Terminal** | `alurai run ...` | One `opencode run` process per step (archived top-level sessions) | scripts, CI, deterministic/unattended runs |
 | **OpenCode chat** | `/run-flow [--flow ...] <input>` | One **native OpenCode child session** per step (`parentID` = chat session), visible in the **Subagents** panel | interactive use where you want to see the agent(s) at work |
 
-In both modes, validation, step ordering, fail-fast, optional timeout, optional
+In both modes, validation, step ordering, bounded failure handling (retries
+and optional failure jumps; fail-fast by default), optional timeout, optional
 artifact/log persistence (`-save-output`), and the deterministic final report
 belong to Alurai (Go), not to the chat model.
 
@@ -53,7 +54,11 @@ saved artifacts can contain your project data.
 
 For a complete flow using every currently supported field and prompt variable,
 see [`examples/flow-complete.yaml`](examples/flow-complete.yaml) and
-[Write flows](docs/02-writing-flows.md#complete-example).
+[Write flows](docs/02-writing-flows.md#complete-example). Steps can keep their
+prompt templates in separate skill files (`prompt_file`, for example
+`.alurai/skills/<step-id>/SKILL.md`), and optional `on_failure` policies provide
+bounded retries (`delay`/`backoff`) plus failure `goto` with `.Failure` context
+(see [Failure handling](docs/02-writing-flows.md#failure-handling-on_failure)).
 
 Optional — use `/run-flow` from OpenCode chat:
 
@@ -72,7 +77,7 @@ Reload OpenCode (`opencode reload` or `/reload`), then in chat in your project:
 | Page | What it covers |
 |---|---|
 | [Install Alurai](docs/01-install.md) | Prerequisites, building the CLI, `PATH`, installing/upgrading the OpenCode plugin |
-| [Write flows](docs/02-writing-flows.md) | YAML format, step fields, templates, validation rules |
+| [Write flows](docs/02-writing-flows.md) | YAML format, step fields, prompt variables, per-step skill files (`prompt_file`), validated JSON output, bounded routes/loops, failure handling (`on_failure`), validation rules |
 | [Run flows from the terminal](docs/03-running-terminal.md) | `validate`, `run`, report examples, timeouts, cancellation |
 | [Use Alurai in OpenCode chat](docs/04-using-in-opencode.md) | `/run-flow` flags, child sessions, limitations |
 | [Flow resolution](docs/05-flow-resolution.md) | Default and global flow locations, `-flow` rules |

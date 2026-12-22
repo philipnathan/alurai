@@ -28,23 +28,26 @@ type RunMeta struct {
 
 // StepRecord is the state of one step attempt saved to run.json.
 type StepRecord struct {
-	Index      int
-	ID         string
-	Type       string
-	Status     RunStatus
-	Attempts   int
-	Attempt    int
-	LoopFrom   string
-	LoopRound  int
-	Agent      string
-	Model      string
-	SessionID  string
-	ExitCode   int
-	ToolErrors int
-	StartedAt  time.Time
-	FinishedAt time.Time
-	DurationMS int64
-	Error      string
+	Index        int
+	ID           string
+	Type         string
+	Status       RunStatus
+	Attempts     int
+	Attempt      int
+	RetryAttempt int
+	LoopFrom     string
+	LoopRound    int
+	FailureFrom  string
+	FailureRound int
+	Agent        string
+	Model        string
+	SessionID    string
+	ExitCode     int
+	ToolErrors   int
+	StartedAt    time.Time
+	FinishedAt   time.Time
+	DurationMS   int64
+	Error        string
 }
 
 // StepArtifacts is the content of one step's artifact files.
@@ -61,6 +64,7 @@ type StepEnv struct {
 	Input   string
 	Steps   map[string]flow.StepOutput
 	Loop    flow.LoopContext
+	Failure flow.FailureContext
 	Harness Harness
 }
 

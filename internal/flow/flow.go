@@ -22,15 +22,23 @@ type Flow struct {
 
 	// Raw stores the original YAML bytes used for the flow.yaml snapshot.
 	Raw []byte `yaml:"-"`
+
+	// onFailureNode is the raw YAML value of the optional flow-level
+	// on_failure default policy.
+	onFailureNode *yaml.Node
+	// failure is the compiled flow-level default policy, populated only after
+	// Validate succeeds.
+	failure *FailurePolicy
 }
 
 // Step is one ordered step inside a flow.
 type Step struct {
-	ID     string `yaml:"id"`
-	Type   string `yaml:"type"`
-	Prompt string `yaml:"prompt"`
-	Agent  string `yaml:"agent"`
-	Model  string `yaml:"model"`
+	ID         string `yaml:"id"`
+	Type       string `yaml:"type"`
+	Prompt     string `yaml:"prompt"`
+	PromptFile string `yaml:"prompt_file"`
+	Agent      string `yaml:"agent"`
+	Model      string `yaml:"model"`
 
 	// outputNode is the raw YAML value of the optional output field, retained
 	// so configuration validation can report step context and YAML locations.
@@ -38,12 +46,22 @@ type Step struct {
 	// routeNode is the raw YAML value of the optional route field, retained
 	// for strict node validation with YAML locations.
 	routeNode *yaml.Node
+	// onFailureNode is the raw YAML value of the optional step-level
+	// on_failure field, retained for strict node validation.
+	onFailureNode *yaml.Node
+	// promptSet/promptFileSet record whether the YAML keys were present, so
+	// explicit empty values and mutually exclusive fields are diagnosed.
+	promptSet     bool
+	promptFileSet bool
 	// schema is the compiled output contract, populated only after Validate
 	// succeeds. It stays nil for steps without an output field.
 	schema *outputjson.Schema
 	// routes is the compiled routing configuration, populated only after
 	// Validate succeeds.
 	routes []Route
+	// failure is the compiled explicit step-level failure policy, populated
+	// only after Validate succeeds (nil means inherit flow-level or default).
+	failure *FailurePolicy
 }
 
 // OutputSchema returns the compiled output schema for the step, or nil when
@@ -71,11 +89,21 @@ type LoopContext struct {
 	Outcome JSONObject
 }
 
+// FailureContext is the failure state available to templates at .Failure. It
+// is a snapshot of the most recent on_failure goto jump; before any jump it is
+// the zero value with empty Step/Error and Round 0.
+type FailureContext struct {
+	Step  string
+	Round int
+	Error string
+}
+
 // TemplateData is the data passed to text/template when rendering prompts.
 type TemplateData struct {
-	Input string
-	Steps map[string]StepOutput
-	Loop  LoopContext
+	Input   string
+	Steps   map[string]StepOutput
+	Loop    LoopContext
+	Failure FailureContext
 
 	projectRoot string
 	fileAccess  bool
@@ -85,15 +113,22 @@ type TemplateData struct {
 // NewTemplateData builds the template dot with an explicit project root used to
 // resolve relative {{ .File "path" }} references. Relative roots are normalized
 // to an absolute path once here so later resolution does not depend on the
-// process working directory. Loop uses its zero value with an empty Outcome.
+// process working directory. Loop and Failure use their zero values.
 func NewTemplateData(projectRoot, input string, steps map[string]StepOutput) TemplateData {
-	return NewTemplateDataWithLoop(projectRoot, input, steps, LoopContext{})
+	return NewTemplateDataWithContext(projectRoot, input, steps, LoopContext{}, FailureContext{})
 }
 
 // NewTemplateDataWithLoop builds the template dot with an explicit loop
 // context. The Outcome map is normalized to a non-nil empty object and copied
 // so later caller mutation cannot change the rendered data.
 func NewTemplateDataWithLoop(projectRoot, input string, steps map[string]StepOutput, loop LoopContext) TemplateData {
+	return NewTemplateDataWithContext(projectRoot, input, steps, loop, FailureContext{})
+}
+
+// NewTemplateDataWithContext builds the template dot with explicit loop and
+// failure contexts. The loop Outcome map is normalized to a non-nil empty
+// object and copied so later caller mutation cannot change the rendered data.
+func NewTemplateDataWithContext(projectRoot, input string, steps map[string]StepOutput, loop LoopContext, failure FailureContext) TemplateData {
 	root := projectRoot
 	if root == "" {
 		root = "."
@@ -110,6 +145,7 @@ func NewTemplateDataWithLoop(projectRoot, input string, steps map[string]StepOut
 		Input:       input,
 		Steps:       steps,
 		Loop:        loop,
+		Failure:     failure,
 		projectRoot: root,
 		fileAccess:  true,
 	}
@@ -118,19 +154,22 @@ func NewTemplateDataWithLoop(projectRoot, input string, steps map[string]StepOut
 // flowYAML mirrors Flow for strict decoding while retaining the raw output node
 // per step.
 type flowYAML struct {
-	Version int        `yaml:"version"`
-	Name    string     `yaml:"name"`
-	Steps   []stepYAML `yaml:"steps"`
+	Version   int        `yaml:"version"`
+	Name      string     `yaml:"name"`
+	Steps     []stepYAML `yaml:"steps"`
+	OnFailure yaml.Node  `yaml:"on_failure"`
 }
 
 type stepYAML struct {
-	ID     string    `yaml:"id"`
-	Type   string    `yaml:"type"`
-	Prompt string    `yaml:"prompt"`
-	Agent  string    `yaml:"agent"`
-	Model  string    `yaml:"model"`
-	Output yaml.Node `yaml:"output"`
-	Route  yaml.Node `yaml:"route"`
+	ID         string    `yaml:"id"`
+	Type       string    `yaml:"type"`
+	Prompt     *string   `yaml:"prompt"`
+	PromptFile *string   `yaml:"prompt_file"`
+	Agent      string    `yaml:"agent"`
+	Model      string    `yaml:"model"`
+	Output     yaml.Node `yaml:"output"`
+	Route      yaml.Node `yaml:"route"`
+	OnFailure  yaml.Node `yaml:"on_failure"`
 }
 
 // Parse strictly decodes YAML (unknown fields rejected, single document only),
@@ -165,6 +204,10 @@ func Parse(data []byte) (*Flow, error) {
 		Steps:   make([]Step, len(raw.Steps)),
 		Raw:     append([]byte(nil), data...),
 	}
+	if raw.OnFailure.Kind != 0 {
+		n := raw.OnFailure
+		f.onFailureNode = &n
+	}
 	for i, rs := range raw.Steps {
 		var outputNode *yaml.Node
 		if rs.Output.Kind != 0 {
@@ -176,15 +219,29 @@ func Parse(data []byte) (*Flow, error) {
 			n := rs.Route
 			routeNode = &n
 		}
-		f.Steps[i] = Step{
-			ID:         rs.ID,
-			Type:       rs.Type,
-			Prompt:     rs.Prompt,
-			Agent:      rs.Agent,
-			Model:      rs.Model,
-			outputNode: outputNode,
-			routeNode:  routeNode,
+		var onFailureNode *yaml.Node
+		if rs.OnFailure.Kind != 0 {
+			n := rs.OnFailure
+			onFailureNode = &n
 		}
+		step := Step{
+			ID:            rs.ID,
+			Type:          rs.Type,
+			Agent:         rs.Agent,
+			Model:         rs.Model,
+			outputNode:    outputNode,
+			routeNode:     routeNode,
+			onFailureNode: onFailureNode,
+		}
+		if rs.Prompt != nil {
+			step.Prompt = *rs.Prompt
+			step.promptSet = true
+		}
+		if rs.PromptFile != nil {
+			step.PromptFile = *rs.PromptFile
+			step.promptFileSet = true
+		}
+		f.Steps[i] = step
 	}
 	applyDefaults(f)
 	return f, nil
